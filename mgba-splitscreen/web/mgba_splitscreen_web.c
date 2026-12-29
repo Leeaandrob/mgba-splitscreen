@@ -450,6 +450,210 @@ static const char g_sandbox_prelude[] =
 	"io=nil; os=nil; package=nil; debug=nil; require=nil; "
 	"dofile=nil; loadfile=nil; load=nil; socket=nil\n";
 
+/* Opt-in synchronous host socket bridge. The page owns transport lifetime. */
+#include <mgba/script/macros.h>
+struct mArcadeSocket { int32_t handle; int32_t kind; char error[64]; };
+mSCRIPT_DECLARE_STRUCT(mArcadeSocket);
+EM_JS(int, mgs_host_sock_available, (), { try { return !!(Module.mgsSocketHost && typeof Module.mgsSocketHost.tcp === 'function'); } catch (_) { return 0; } });
+EM_JS(int, mgs_host_sock_bind, (const char* a, int n, int port), {
+  try { return Module.mgsSocketHost.bind(n ? UTF8ToString(a,n) : null,port)|0; } catch (_) { return 0; }
+});
+EM_JS(int, mgs_host_sock_tcp, (), { try { return Module.mgsSocketHost.tcp()|0; } catch (_) { return 0; } });
+EM_JS(int, mgs_host_sock_listen, (int h), { try { return Module.mgsSocketHost.listen(h)|0; } catch (_) { return -1; } });
+EM_JS(int, mgs_host_sock_accept, (int h), { try { return Module.mgsSocketHost.accept(h)|0; } catch (_) { return 0; } });
+EM_JS(int, mgs_host_sock_connect, (int h, const char* a, int n, int p), {
+  try { return Module.mgsSocketHost.connect(h, UTF8ToString(a,n),p)|0; } catch (_) { return -1; }
+});
+EM_JS(int, mgs_host_sock_send, (int h, const uint8_t* p, int n), {
+  try { return Module.mgsSocketHost.send(h, HEAPU8.slice(p,p+n))|0; } catch (_) { return -1; }
+});
+EM_JS(int, mgs_host_sock_receive, (int h, uint8_t* out, int cap), {
+  try { var b=Module.mgsSocketHost.receive(h,cap); if (!b || !b.length) return -1;
+    var n=Math.min(cap,b.length); HEAPU8.set(b.subarray(0,n),out); return n;
+  } catch (_) { return -1; }
+});
+EM_JS(int, mgs_host_sock_hasdata, (int h, int kind), { try { return Module.mgsSocketHost.hasdata(h,kind)|0; } catch (_) { return -1; } });
+EM_JS(int, mgs_host_sock_close, (int h, int kind), { try { return Module.mgsSocketHost.close(h,kind)|0; } catch (_) { return 0; } });
+EM_JS(int, mgs_host_sock_last_error, (char* out, int cap), {
+  try { var s=String(Module.mgsSocketHost.last_error() || 'invalid state');
+    var b=new TextEncoder().encode(s), n=Math.min(b.length,cap-1);
+    HEAPU8.set(b.subarray(0,n),out); HEAPU8[out+n]=0; return n;
+  } catch (_) { HEAPU8[out]=0; return 0; }
+});
+static void arcade_error(struct mArcadeSocket* s) {
+    mgs_host_sock_last_error(s->error, sizeof(s->error));
+    if (!s->error[0]) strcpy(s->error, "invalid state");
+}
+static struct mScriptValue* arcade_create(void) {
+    struct mScriptValue* v = mScriptValueAlloc(mSCRIPT_TYPE_MS_S(mArcadeSocket));
+    v->value.opaque = calloc(1, sizeof(struct mArcadeSocket));
+    v->flags = mSCRIPT_VALUE_FLAG_FREE_BUFFER;
+    return v;
+}
+static void arcade_close(struct mArcadeSocket* s) {
+    if (s->handle) { mgs_host_sock_close(s->handle,s->kind); s->handle=0; }
+}
+static int32_t arcade_open(struct mArcadeSocket* s, const char* addr, uint16_t port) {
+    if (s->handle) { strcpy(s->error,"invalid state"); return -1; }
+    s->handle=mgs_host_sock_bind(addr, addr ? strlen(addr) : 0, port); s->kind=1;
+    if (!s->handle) { arcade_error(s); return -1; } s->error[0]=0; return 0;
+}
+static int32_t arcade_connect(struct mArcadeSocket* s, const char* addr, uint16_t port) {
+    if (!addr) { strcpy(s->error, "invalid argument"); return -1; }
+    if (!s->handle) { s->handle=mgs_host_sock_tcp(); s->kind=0; }
+    if (!s->handle || mgs_host_sock_connect(s->handle,addr,strlen(addr),port)) { arcade_error(s); return -1; }
+    s->error[0]=0; return 0;
+}
+static int32_t arcade_listen(struct mArcadeSocket* s, uint32_t backlog) {
+    (void)backlog;
+    if (!s->handle || mgs_host_sock_listen(s->handle)) { arcade_error(s); return -1; }
+    s->error[0]=0; return 0;
+}
+static struct mScriptValue* arcade_accept(struct mArcadeSocket* s) {
+    struct mScriptValue* v=arcade_create();
+    struct mArcadeSocket* c=v->value.opaque;
+    c->handle=mgs_host_sock_accept(s->handle); c->kind=0;
+    if (!c->handle) { arcade_error(s); arcade_error(c); } else s->error[0]=0;
+    return v;
+}
+static int32_t arcade_send(struct mArcadeSocket* s, struct mScriptString* data) {
+    int n=mgs_host_sock_send(s->handle,(const uint8_t*)data->buffer,data->size);
+    if (n<0) arcade_error(s); else s->error[0]=0; return n;
+}
+static struct mScriptValue* arcade_recv(struct mArcadeSocket* s, uint32_t cap) {
+    if (cap>65536) cap=65536;
+    struct mScriptValue* v=mScriptStringCreateEmpty(cap);
+    struct mScriptString* str=v->value.string;
+    int n=cap ? mgs_host_sock_receive(s->handle,(uint8_t*)str->buffer,cap) : -1;
+    if (n<=0) { str->size=0; arcade_error(s); } else { str->size=n; s->error[0]=0; }
+    return v;
+}
+static int32_t arcade_select(struct mArcadeSocket* s, int64_t timeout) {
+    (void)timeout;
+    int n=mgs_host_sock_hasdata(s->handle,s->kind);
+    if (n<0) arcade_error(s); else s->error[0]=0; return n;
+}
+static struct mScriptValue* arcade_last_error(struct mArcadeSocket* s) {
+    size_t n=strlen(s->error);
+    struct mScriptValue* v=mScriptStringCreateEmpty(n);
+    memcpy(v->value.string->buffer,s->error,n); v->value.string->size=n;
+    return v;
+}
+mSCRIPT_BIND_FUNCTION(mArcadeSocketCreate_Binding, W(mArcadeSocket), arcade_create, 0);
+mSCRIPT_DECLARE_STRUCT_VOID_METHOD(mArcadeSocket, close, arcade_close, 0);
+mSCRIPT_DECLARE_STRUCT_METHOD(mArcadeSocket, W(mArcadeSocket), accept, arcade_accept, 0);
+mSCRIPT_DECLARE_STRUCT_METHOD(mArcadeSocket, S32, open, arcade_open, 2, CHARP, address, U16, port);
+mSCRIPT_DECLARE_STRUCT_METHOD(mArcadeSocket, S32, connect, arcade_connect, 2, CHARP, address, U16, port);
+mSCRIPT_DECLARE_STRUCT_METHOD(mArcadeSocket, S32, listen, arcade_listen, 1, U32, backlog);
+mSCRIPT_DECLARE_STRUCT_METHOD(mArcadeSocket, S32, send, arcade_send, 1, STR, data);
+mSCRIPT_DECLARE_STRUCT_METHOD(mArcadeSocket, WSTR, recv, arcade_recv, 1, U32, cap);
+mSCRIPT_DECLARE_STRUCT_METHOD(mArcadeSocket, S32, select, arcade_select, 1, S64, timeout);
+mSCRIPT_DECLARE_STRUCT_METHOD(mArcadeSocket, WSTR, lastError, arcade_last_error, 0);
+mSCRIPT_DEFINE_STRUCT(mArcadeSocket)
+    mSCRIPT_DEFINE_INTERNAL
+    mSCRIPT_DEFINE_STRUCT_DEINIT_NAMED(mArcadeSocket, close)
+    mSCRIPT_DEFINE_STRUCT_METHOD(mArcadeSocket, close)
+    mSCRIPT_DEFINE_STRUCT_METHOD(mArcadeSocket, accept)
+    mSCRIPT_DEFINE_STRUCT_METHOD(mArcadeSocket, open)
+    mSCRIPT_DEFINE_STRUCT_METHOD(mArcadeSocket, connect)
+    mSCRIPT_DEFINE_STRUCT_METHOD(mArcadeSocket, listen)
+    mSCRIPT_DEFINE_STRUCT_METHOD(mArcadeSocket, send)
+    mSCRIPT_DEFINE_STRUCT_METHOD(mArcadeSocket, recv)
+    mSCRIPT_DEFINE_STRUCT_METHOD(mArcadeSocket, select)
+    mSCRIPT_DEFINE_STRUCT_METHOD(mArcadeSocket, lastError)
+mSCRIPT_DEFINE_END;
+static void arcade_attach_socket(struct mScriptContext* context) {
+    mScriptContextExportNamespace(context, "_arcade_socket", (struct mScriptKVPair[]) {
+        mSCRIPT_KV_PAIR(create, &mArcadeSocketCreate_Binding), mSCRIPT_KV_SENTINEL
+    });
+}
+
+static const char g_socket_shim[] =
+    "do\n"
+    "  local create = _arcade_socket.create\n"
+    "  _arcade_socket = nil\n"
+    "  _socket = nil\n"
+    "  local sockets = {}\n"
+    "  local function wrap(n, raw)\n"
+    "    if n < 0 then return nil, raw:lastError() end\n"
+    "    return n\n"
+    "  end\n"
+    "  local function object(raw, kind)\n"
+    "    local s = {_s=raw, _kind=kind, _callbacks={}, _next=0, _closed=false}\n"
+    "    sockets[#sockets+1] = s\n"
+    "    function s:listen(backlog)\n"
+    "      local n,e=wrap(self._s:listen(backlog or 4),self._s)\n"
+    "      if not n then return nil,e end\n"
+    "      return true\n"
+    "    end\n"
+    "    function s:accept()\n"
+    "      local c=self._s:accept()\n"
+    "      if c:select(0) < 0 then return nil, self._s:lastError() end\n"
+    "      return object(c,0)\n"
+    "    end\n"
+    "    function s:connect(host, port)\n"
+    "      local n,e=wrap(self._s:connect(host,port),self._s)\n"
+    "      if not n then return nil,e end\n"
+    "      return true\n"
+    "    end\n"
+    "    function s:send(data,i,j)\n"
+    "      if type(data) ~= 'string' then return nil,'invalid argument' end\n"
+    "      local n=#data; i=i or 1; j=j or n\n"
+    "      if i<0 then i=n+i+1 end\n"
+    "      if j<0 then j=n+j+1 end\n"
+    "      data=data:sub(i,j)\n"
+    "      return wrap(self._s:send(data),self._s)\n"
+    "    end\n"
+    "    function s:receive(n)\n"
+    "      if type(n)~='number' or n<1 then return nil,'invalid argument' end\n"
+    "      local data=self._s:recv(n)\n"
+    "      if #data==0 then return nil,self._s:lastError() end\n"
+    "      return data\n"
+    "    end\n"
+    "    function s:hasdata()\n"
+    "      local n,e=wrap(self._s:select(0),self._s)\n"
+    "      if not n then return nil,e end\n"
+    "      return n==1\n"
+    "    end\n"
+    "    function s:close() self._closed=true; self._callbacks={}; self._s:close() end\n"
+    "    function s:add(event,callback)\n"
+    "      self._next=self._next+1\n"
+    "      self._callbacks[self._next]={event,callback}\n"
+    "      return self._next\n"
+    "    end\n"
+    "    function s:remove(id) self._callbacks[id]=nil end\n"
+    "    function s:poll()\n"
+    "      if self._closed then return end\n"
+    "      local ready,err=self:hasdata()\n"
+    "      local event=ready and 'received' or (err and err~='would block' and 'error')\n"
+    "      if event then\n"
+    "        for _,cb in pairs(self._callbacks) do\n"
+    "          if cb[1]==event then pcall(cb[2],self,err) end\n"
+    "        end\n"
+    "      end\n"
+    "    end\n"
+    "    return s\n"
+    "  end\n"
+    "  socket={}\n"
+    "  function socket.tcp() return object(create(),0) end\n"
+    "  function socket.bind(addr,port)\n"
+    "    local s=object(create(),1)\n"
+    "    local n,e=wrap(s._s:open(addr or '',port),s._s)\n"
+    "    if not n then s:close(); return nil,e end\n"
+    "    return s\n"
+    "  end\n"
+    "  function socket.connect(host,port)\n"
+    "    local s=socket.tcp()\n"
+    "    local ok,e=s:connect(host,port)\n"
+    "    if not ok then s:close(); return nil,e end\n"
+    "    return s\n"
+    "  end\n"
+    "  if callbacks and callbacks.add then\n"
+    "    callbacks:add('frame',function() for _,s in ipairs(sockets) do s:poll() end end)\n"
+    "  end\n"
+    "end\n"
+;
+
 static void script_drop_synthetic_core(void) {
 	if (!g_synthetic_core) return;
 	struct Player* p = &g_players[0];
@@ -509,6 +713,14 @@ int mgs_script_init(void) {
 		mgs_script_quit();
 		script_drop_synthetic_core();
 		return -4;
+	}
+	if (mgs_host_sock_available()) {
+		arcade_attach_socket(&g_script_ctx);
+		struct VFile* socket_vf = VFileFromConstMemory(g_socket_shim, sizeof(g_socket_shim)-1);
+		if (!socket_vf) { mgs_script_quit(); script_drop_synthetic_core(); return -5; }
+		bool socket_loaded = mScriptContextLoadVF(&g_script_ctx, "socket-shim.lua", socket_vf);
+		socket_vf->close(socket_vf);
+		if (!socket_loaded) { mgs_script_quit(); script_drop_synthetic_core(); return -6; }
 	}
 	mScriptContextAttachCore(&g_script_ctx, p->core);
 	g_script_attached = true;
