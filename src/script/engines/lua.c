@@ -938,7 +938,41 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * with partitions >= reaching splits — and scan/memcmp bytes run
  * far faster than the recursive item steps W is calibrated on; the
  * scaled fitting pin (proof ab4) and the backref containment
- * (ab6) pin both sides.
+ * (ab6) pin both sides. FIX13: that audit priced ONE compare
+ * per reaching split/start, but a REPEATED backreference
+ * compares once per OCCURRENCE: "(a%b())" .. ("%1" x600) .. "z"
+ * over ("a(c^664)") x1200 charged 4,614,725 total (literal
+ * F * W = 3,609,600 with W = 1208 + 600 x 3, the capture's
+ * mandatory minimum; base 50,101 + analysis 154,624 + scan
+ * 800,400; the FIX12 floor F * S/16 = 49,950 at S = 666, one
+ * span) fitting the frame budget, while every start captured
+ * a 667-byte block and memcmp-compared it up to 600 times
+ * against the following identical blocks: 155-184 ms/frame
+ * (152.7 ms measured pre-FIX13 on this machine, probe before
+ * the fix; gmatch first iteration the same, a sequential
+ * k = 2 capture "(a%b()%b())" .. ("%1" x300) 96.1 ms at a
+ * fitting 3,465,750, a load-scaled shape fitting the load
+ * budget at 46,615,493 and burning 640 ms at load). W now
+ * charges a backreference whose capture CONTAINS %b (directly,
+ * nested, or through an inner backreference) at the capture's
+ * subject-bounded length per occurrence instead of its
+ * minimum: min(nEff, fixed parts + sum of Bi over the %b
+ * items inside the capture) — the exact Bi of each item's
+ * pair, occurrences summed, distinct pairs still scanned
+ * once each (no new subject scans, scan charge unchanged;
+ * the >8-pairs / alloc-failure fallback bound prices every
+ * item, an uncomputed width falls back to nEff). Probe:
+ * capture length 1 + 666 = 667, W = 1208 + 600 x 667 =
+ * 401,408, literal 481,689,600, total 482,694,725, rejected
+ * pre-delegation at both budgets. The min(nEff, ...) cap is
+ * the capture-in-subject bound itself (a capture cannot be
+ * longer than the subject), so a many-%b capture over a
+ * small subject still passes (proof ae5); small repeated
+ * blocks keep Bi at the block span, so the per-occurrence
+ * charge stays proportional to the block, not the subject
+ * (ae5). Captures without %b keep the FIX8/FIX9 bounded-max /
+ * variable-minimum charge exactly, and patterns without a
+ * backreference keep W = plenEff.
  *
  * The term from instances: one cached subject scan per DISTINCT
  * (bitmap, count) shape computes runSum — the sum over every subject
@@ -982,6 +1016,10 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * candidate and F = nEff. W (FIX8/FIX9) = plenEff + the bounded
  * (maximum) length of every backreference item's capture — or, since
  * FIX9, its mandatory MINIMUM length when the capture is variable
+ * (FIX13: a variable capture containing %b charges its
+ * subject-bounded length min(nEff, fixed + sum of Bi inside the
+ * capture) per backreference occurrence instead of the minimum —
+ * see above)
  * (a quantified item inside it): (b*..a^295..)%1x147b over a^80000
  * added 0 for the variable capture and F*plen = 47.52M fit the load
  * budget while every %1 compared the mandatory 295 bytes (1128 ms at
@@ -1436,13 +1474,52 @@ static void _luaQAddSat(uint64_t* acc, uint64_t v) {
 	}
 }
 
+/* FIX10: one distinct %b (open, close) pair of a parsed pattern.
+ * FIX12: `count` is how many %b ITEMS of the pattern use this pair
+ * (occurrences, not just distinct pairs — the sequential width
+ * sums Bi per item) and `width` the pair's exact Bi, filled in by
+ * _luaQBalanceSeqWidth. FIX13: defined before the expanded-width
+ * walk, which prices a %b-containing capture from the same Bi. */
+struct _luaQBalPair {
+	uint8_t open;
+	uint8_t close;
+	uint32_t count;
+	uint64_t width;
+};
+
+/* FIX13: the Bi one %b item (open, close) is priced at in a
+ * capture's subject-bounded length: the pair's exact width when
+ * the balance scan computed it, the conservative fallback bound
+ * (more than _LUAQ_BAL_PAIRS_MAX pairs / alloc failure — the
+ * pair may not even be stored), and nEff when no width was
+ * computed at all (saturated / scan-tripped branches, whose
+ * terms already dominate; a capture cannot exceed the subject,
+ * so nEff is always a sound bound). */
+static uint64_t _luaQBalItemWidth(const struct _luaQItem* it, const struct _luaQBalPair* pairs, size_t npairs, uint64_t fallbackWidth, size_t nEff) {
+	size_t k;
+	for (k = 0; k < npairs; ++k) {
+		if (pairs[k].open == it->aux && pairs[k].close == it->aux2) {
+			return pairs[k].width ? pairs[k].width : (uint64_t) nEff;
+		}
+	}
+	return fallbackWidth ? fallbackWidth : (uint64_t) nEff;
+}
+
 /* FIX8/FIX9: one open-capture frame of the expanded-width walk.
  * `lenMax` is the capture's bounded (maximum) content length so far
  * (valid only while not variable), `lenMin` its mandatory (minimum)
  * content length — always tracked, since FIX9 charges a variable
- * capture's backreferences at the minimum — both saturating,
- * `variable` marks unbounded content (a quantified item, %b, or a
- * backreference to an unbounded/invalid target), and `slot` is the
+ * capture's backreferences at the minimum — both saturating.
+ * FIX13: `lenBal` is the capture's subject-bounded content length
+ * so far (fixed/bounded parts at their maximum, each %b item at
+ * its pair's Bi, a quantified CHAR at its minimum — the run
+ * partitions price the rest — saturating, capped at nEff when
+ * charged) and `hasBal` marks a capture containing %b directly,
+ * nested, or through an inner backreference; a backreference to
+ * a hasBal capture charges min(nEff, lenBal) per occurrence
+ * instead of the minimum. `variable` marks unbounded content (a
+ * quantified item, %b, or a backreference to an unbounded/invalid
+ * target), and `slot` is the
  * backref-record slot: 0 = none (a capture number > 9, which no %1-%9
  * can reference), else the 1-based capture number clamped to 1..9. A
  * '()' position capture never gets a frame at all (it pushes none —
@@ -1451,7 +1528,9 @@ static void _luaQAddSat(uint64_t* acc, uint64_t v) {
 struct _luaQCapFrame {
 	uint64_t lenMax;
 	uint64_t lenMin;
+	uint64_t lenBal; /* FIX13: subject-bounded length (see above) */
 	bool variable;
+	bool hasBal;     /* FIX13: capture contains %b (see above) */
 	uint8_t slot;
 };
 
@@ -1462,11 +1541,13 @@ struct _luaQCapFrame {
  * memcmp-compares the whole captured text at every %k item, so one
  * attempt walks plenEff item bytes PLUS, per backreference item, the
  * bounded (maximum) length of its capture, or the mandatory (minimum)
- * length when the capture is variable (FIX9):
+ * length when the capture is variable (FIX9) — FIX13: or, when the
+ * capture contains %b, its subject-bounded length (below):
  *
- *   W = plenEff + sum over every backreference item of (bounded ?
- *       maximum : minimum) capture length, saturating at
- *       _LUAQ_TERM_SAT.
+ *   W = plenEff + sum over every backreference item of (contains %b ?
+ *       min(nEff, subject-bounded capture length)
+ *       : bounded ? maximum : minimum) capture length, saturating
+ *       at _LUAQ_TERM_SAT.
  *
  * (The FIX8 re-review probe: "("..a^295..")"..("%1"):rep(147).."b"
  * over a^80000 has plen 592 — F*592 = 47.4M fits the 50M load budget —
@@ -1481,30 +1562,57 @@ struct _luaQCapFrame {
  * start, 1128 ms at load; the minimum length 295 charges
  * W = 594 + 147*295 = 43,959, F*W = 3,516,720,000.)
  *
+ * (The FIX13 re-review probe: "(a%b())" .. ("%1" x600) .. "z" over
+ * ("a(c^664)") x1200 — the capture is VARIABLE (%b), so FIX9 added
+ * its minimum 3 per %1 and the total 4,614,725 fit the frame
+ * budget, while every start captured a 667-byte block and compared
+ * it up to 600 times, 152.7 ms/frame measured pre-FIX13; the
+ * subject-bounded capture length 1 + Bi 666 = 667 charges
+ * W = 1208 + 600*667 = 401,408, F*W = 481,689,600. One compare
+ * per start was the FIX10-FIX12 audit's unit; a repeated
+ * backreference compares per OCCURRENCE, so the charge is per
+ * occurrence too. `pairs`/`npairs`/`fallbackWidth`/`nEff` carry
+ * the Bi the balance scan already computed — no new subject
+ * scans; see _luaQBalItemWidth for the fallback bounds.)
+ *
  * The walk is O(items) and runs ONLY when the parse saw a
  * backreference (no-backref patterns keep W = plenEff exactly); it is
  * covered by the plen*128 analysis charge. Capture-length semantics
  * (captures numbered by opening order, Lua semantics; every frame
- * tracks BOTH a maximum and a mandatory minimum, saturating):
- *  - CHAR quant 0: min+1, max+1. '?': min+0, max+1. '+': min+1 and
- *    VARIABLE. '*', '-': min+0 and VARIABLE.
- *  - %b: min+2 (open+close) and VARIABLE. %f frontier and '$': zero
- *    width.
+ * tracks a maximum, a mandatory minimum and — FIX13 — a
+ * subject-bounded length lenBal with a hasBal flag, saturating):
+ *  - CHAR quant 0: min+1, max+1, lenBal+1. '?': min+0, max+1,
+ *    lenBal+1. '+': min+1, lenBal+1 and VARIABLE. '*', '-': min+0,
+ *    lenBal+0 and VARIABLE (a quantified run's excess over its
+ *    minimum is priced by the segment partitions, not lenBal).
+ *  - %b: min+2 (open+close), lenBal+Bi (the exact span of its
+ *    pair in this subject), hasBal and VARIABLE. Sequential %b
+ *    items inside one capture sum their Bi (k = 2:
+ *    "(a%b()%b())" lenBal = 1 + Bi1 + Bi2). %f frontier and '$':
+ *    zero width.
  *  - '()' position capture: consumes a capture number, contributes 0,
  *    pushes NO frame (the parser consumed both parens, so no CAP_CLOSE
  *    item follows — a pushed frame would never pop and would
  *    desynchronize the stack), and is not a valid backref target
  *    (stock's match_capture never matches a position capture).
- *  - Backreference %k with capture k already CLOSED: adds capture k's
- *    maximum (bounded) or minimum (variable, FIX9) length to W, its
- *    minimum to the enclosing capture's minimum, and its maximum to
- *    the enclosing maximum when bounded (a variable target marks the
- *    enclosing capture VARIABLE). Nested captures: on close the
- *    child's minimum always adds to the parent minimum, its maximum
- *    to the parent maximum when bounded, child VARIABLE => parent
- *    VARIABLE — ((a^25)%2) has capture1 length 50, capture2 length 25,
- *    and the inner %2 adds 25 to W; ((b*a^20)%2) has capture1 minimum
- *    40, capture2 minimum 20, and the inner %2 adds 20 to W.
+ *  - Backreference %k with capture k already CLOSED: adds to W
+ *    capture k's subject-bounded length min(nEff, lenBal) when it
+ *    contains %b (FIX13, per occurrence — never less than its
+ *    minimum, Bi can be 1 when no open byte exists and the capture
+ *    then never matches), else its maximum (bounded) or minimum
+ *    (variable, FIX9); its minimum adds to the enclosing capture's
+ *    minimum, its maximum to the enclosing maximum when bounded (a
+ *    variable target marks the enclosing capture VARIABLE), and
+ *    its lenBal/hasBal propagate to the enclosing capture (so
+ *    "(a%b())(%1)%2" prices %2 at the same 667: capture2 contains
+ *    %b through the inner backreference). Nested captures: on
+ *    close the child's minimum and lenBal always add to the
+ *    parent's, hasBal propagates, its maximum adds to the parent
+ *    maximum when bounded, child VARIABLE => parent VARIABLE —
+ *    ((a^25)%2) has capture1 length 50, capture2 length 25, and
+ *    the inner %2 adds 25 to W; ((b*a^20)%2) has capture1 minimum
+ *    40, capture2 minimum 20, and the inner %2 adds 20 to W;
+ *    ((a%b()))%2 over a 667-byte block adds 667 per %2.
  *  - %k with capture k a position capture, unclosed or unknown: adds
  *    0 to W and marks the enclosing capture VARIABLE — invalid/
  *    unfinished backrefs error cheaply in stock Lua on first reach;
@@ -1515,11 +1623,13 @@ struct _luaQCapFrame {
  *    get their own number. All length additions saturate.
  * More than _LUAQ_CAP_FRAMES_MAX nested open captures saturates W
  * outright (see the constant's comment). */
-static uint64_t _luaQExpandedWidth(const struct _luaQItem* items, size_t n, size_t plenEff) {
+static uint64_t _luaQExpandedWidth(const struct _luaQItem* items, size_t n, size_t plenEff, const struct _luaQBalPair* pairs, size_t npairs, uint64_t fallbackWidth, size_t nEff) {
 	struct _luaQCapFrame frames[_LUAQ_CAP_FRAMES_MAX];
 	uint64_t closedMax[9]; /* closed captures by 1-based number: bounded maximum */
 	uint64_t closedMin[9]; /* mandatory minimum (FIX9: charged when variable) */
+	uint64_t closedBal[9]; /* FIX13: subject-bounded length (charged when hasBal) */
 	bool closedBounded[9];
+	bool closedHasBal[9]; /* FIX13: capture contains %b */
 	bool closedKnown[9]; /* capture number closed at all (position captures never) */
 	size_t depth = 0;
 	size_t opened = 0; /* capture numbers are assigned by opening order */
@@ -1527,7 +1637,9 @@ static uint64_t _luaQExpandedWidth(const struct _luaQItem* items, size_t n, size
 	int i;
 	memset(closedMax, 0, sizeof(closedMax));
 	memset(closedMin, 0, sizeof(closedMin));
+	memset(closedBal, 0, sizeof(closedBal));
 	memset(closedBounded, 0, sizeof(closedBounded));
+	memset(closedHasBal, 0, sizeof(closedHasBal));
 	memset(closedKnown, 0, sizeof(closedKnown));
 	for (i = 0; i < (int) n; ++i) {
 		const struct _luaQItem* it = &items[i];
@@ -1538,17 +1650,20 @@ static uint64_t _luaQExpandedWidth(const struct _luaQItem* items, size_t n, size
 			}
 			if (it->quant == 0) {
 				_luaQAddSat(&frames[depth - 1].lenMin, 1);
+				_luaQAddSat(&frames[depth - 1].lenBal, 1);
 				if (!frames[depth - 1].variable) {
 					_luaQAddSat(&frames[depth - 1].lenMax, 1);
 				}
 			} else if (it->quant == '?') {
-				/* can match empty: maximum only */
+				/* can match empty: maximum (and lenBal) only */
+				_luaQAddSat(&frames[depth - 1].lenBal, 1);
 				if (!frames[depth - 1].variable) {
 					_luaQAddSat(&frames[depth - 1].lenMax, 1);
 				}
 			} else if (it->quant == '+') {
 				/* must consume one: minimum 1, unbounded above */
 				_luaQAddSat(&frames[depth - 1].lenMin, 1);
+				_luaQAddSat(&frames[depth - 1].lenBal, 1);
 				frames[depth - 1].variable = true;
 			} else {
 				frames[depth - 1].variable = true; /* '*' / '-': unbounded */
@@ -1556,8 +1671,13 @@ static uint64_t _luaQExpandedWidth(const struct _luaQItem* items, size_t n, size
 			break;
 		case _LUAQ_IT_BALANCED:
 			if (depth) {
-				/* %bxy matches at least the open and close bytes */
+				/* %bxy matches at least the open and close bytes;
+				 * FIX13: its subject-bounded span is Bi, summed
+				 * per %b item inside the capture */
 				_luaQAddSat(&frames[depth - 1].lenMin, 2);
+				_luaQAddSat(&frames[depth - 1].lenBal,
+					_luaQBalItemWidth(it, pairs, npairs, fallbackWidth, nEff));
+				frames[depth - 1].hasBal = true;
 				frames[depth - 1].variable = true; /* unbounded above */
 			}
 			break;
@@ -1567,13 +1687,30 @@ static uint64_t _luaQExpandedWidth(const struct _luaQItem* items, size_t n, size
 		case _LUAQ_IT_BACKREF: {
 			unsigned k = (unsigned) (it->aux - '1');
 			if (k < 9 && closedKnown[k]) {
-				/* FIX9: a variable capture charges its mandatory
+				/* FIX13: a capture containing %b charges its
+				 * subject-bounded length min(nEff, lenBal) per
+				 * backreference occurrence — the compare at
+				 * every start is up to that wide, and a repeated
+				 * backreference repeats the compare (the FIX9
+				 * minimum, %b contributing 2, priced one compare
+				 * per start however many %k items followed).
+				 * Never less than the minimum. FIX9: any other
+				 * variable capture charges its mandatory
 				 * minimum — the compare at every start is at
 				 * least that wide, whatever the quantified items
 				 * inside it consumed */
-				_luaQAddSat(&w, closedBounded[k] ? closedMax[k] : closedMin[k]);
+				if (closedHasBal[k]) {
+					uint64_t bal = closedBal[k] > closedMin[k] ? closedBal[k] : closedMin[k];
+					_luaQAddSat(&w, bal > (uint64_t) nEff ? (uint64_t) nEff : bal);
+				} else {
+					_luaQAddSat(&w, closedBounded[k] ? closedMax[k] : closedMin[k]);
+				}
 				if (depth) {
 					_luaQAddSat(&frames[depth - 1].lenMin, closedMin[k]);
+					_luaQAddSat(&frames[depth - 1].lenBal, closedBal[k]);
+					if (closedHasBal[k]) {
+						frames[depth - 1].hasBal = true;
+					}
 					if (closedBounded[k]) {
 						if (!frames[depth - 1].variable) {
 							_luaQAddSat(&frames[depth - 1].lenMax, closedMax[k]);
@@ -1614,7 +1751,9 @@ static uint64_t _luaQExpandedWidth(const struct _luaQItem* items, size_t n, size
 			}
 			frames[depth].lenMax = 0;
 			frames[depth].lenMin = 0;
+			frames[depth].lenBal = 0;
 			frames[depth].variable = false;
+			frames[depth].hasBal = false;
 			/* numbers > 9 cannot be referenced by %1-%9 */
 			frames[depth].slot = (number <= 9) ? (uint8_t) number : 0;
 			++depth;
@@ -1628,8 +1767,10 @@ static uint64_t _luaQExpandedWidth(const struct _luaQItem* items, size_t n, size
 			if (frames[depth].slot) {
 				closedKnown[frames[depth].slot - 1] = true;
 				closedBounded[frames[depth].slot - 1] = !frames[depth].variable;
+				closedHasBal[frames[depth].slot - 1] = frames[depth].hasBal;
 				closedMax[frames[depth].slot - 1] = frames[depth].lenMax;
 				closedMin[frames[depth].slot - 1] = frames[depth].lenMin;
+				closedBal[frames[depth].slot - 1] = frames[depth].lenBal;
 			}
 			if (depth) {
 				/* nested captures: the child's minimum always adds
@@ -1638,6 +1779,10 @@ static uint64_t _luaQExpandedWidth(const struct _luaQItem* items, size_t n, size
 				 * the parent maximum when bounded, child VARIABLE
 				 * => parent VARIABLE */
 				_luaQAddSat(&frames[depth - 1].lenMin, frames[depth].lenMin);
+				_luaQAddSat(&frames[depth - 1].lenBal, frames[depth].lenBal);
+				if (frames[depth].hasBal) {
+					frames[depth - 1].hasBal = true;
+				}
 				if (frames[depth].variable) {
 					frames[depth - 1].variable = true;
 				} else if (!frames[depth - 1].variable) {
@@ -1770,18 +1915,6 @@ static uint64_t _luaQCountInSet(const uint8_t* bits, const char* subject, size_t
 	return count;
 }
 
-/* FIX10: one distinct %b (open, close) pair of a parsed pattern.
- * FIX12: `count` is how many %b ITEMS of the pattern use this pair
- * (occurrences, not just distinct pairs — the sequential width
- * sums Bi per item) and `width` the pair's exact Bi, filled in by
- * _luaQBalanceSeqWidth. */
-struct _luaQBalPair {
-	uint8_t open;
-	uint8_t close;
-	uint32_t count;
-	uint64_t width;
-};
-
 /* FIX10/FIX12: sequential balance width
  * S = min(nEff, sum over %b ITEMS of Bi), Bi the longest span (in
  * subject bytes) a matchbalance scan for that item's (open, close)
@@ -1818,16 +1951,22 @@ struct _luaQBalPair {
  *    S = min(nEff, totalItems * bound). Documented conservative
  *    worst case, like the other caps; it never saturates, so a
  *    many-pair pattern over a small subject still passes.
+ *    FIX13: the bound is also stored in every stored pair's
+ *    `width` and surfaced through *fallbackWidth (0 on the exact
+ *    path), so the expanded-width walk prices a %b-containing
+ *    capture's items at the same bound — including items whose
+ *    pair was never stored past the cap.
  * No open byte in the subject: matchbalance fails on its first
  * byte check, Bi = 1 per item and S = min(nEff, totalItems). The
  * result is at least 1 and at most nEff (1 when nEff is 0), and
  * S >= B with equality for a single %b item. */
-static uint64_t _luaQBalanceSeqWidth(const char* subject, size_t nEff, struct _luaQBalPair* pairs, size_t npairs, bool pairOverflow, uint32_t totalItems, const uint8_t* openBits) {
+static uint64_t _luaQBalanceSeqWidth(const char* subject, size_t nEff, struct _luaQBalPair* pairs, size_t npairs, bool pairOverflow, uint32_t totalItems, const uint8_t* openBits, uint64_t* fallbackWidth) {
 	uint64_t cap = nEff ? (uint64_t) nEff : 1;
 	uint64_t seq = 0;
 	uint32_t* stack = NULL;
 	bool fallback = pairOverflow || nEff > UINT32_MAX;
 	size_t k;
+	*fallbackWidth = 0;
 	if (!fallback) {
 		bool needStack = false;
 		for (k = 0; k < npairs; ++k) {
@@ -1852,6 +1991,13 @@ static uint64_t _luaQBalanceSeqWidth(const char* subject, size_t nEff, struct _l
 				bound = (uint64_t) (nEff - i);
 				break;
 			}
+		}
+		/* FIX13: every stored pair prices at the bound, and
+		 * unstored pairs (past the cap) read it from
+		 * *fallbackWidth in the expanded-width walk */
+		*fallbackWidth = bound;
+		for (k = 0; k < npairs; ++k) {
+			pairs[k].width = bound;
 		}
 		/* S = min(cap, totalItems * bound), overflow-safe */
 		if (totalItems && bound > cap / totalItems) {
@@ -2100,6 +2246,7 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 	bool balPairOverflow = false;
 	uint8_t balanceOpenBits[32];
 	uint64_t balanceSeqWidth = 0;
+	uint64_t balanceFallbackWidth = 0; /* FIX13: fallback Bi bound, 0 = exact */
 	uint64_t balanceIterFloor = 0;
 	bool scanTrip = false;
 	uint64_t scanChargeVal = 0;
@@ -2661,7 +2808,7 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 		 * when the run term below overflows — the saturated term
 		 * dominates either way, and the width scans were already
 		 * counted and paid in the scan pre-check. */
-		balanceSeqWidth = _luaQBalanceSeqWidth(subject, nEff, balPairs, nBalPairs, balPairOverflow, balItemCount, balanceOpenBits);
+		balanceSeqWidth = _luaQBalanceSeqWidth(subject, nEff, balPairs, nBalPairs, balPairOverflow, balItemCount, balanceOpenBits, &balanceFallbackWidth);
 		t = _luaQRunTermSum(balanceBits, subject, nEff, eb, remaining, &rb, &over);
 		if (over) {
 			firstTerm = _LUAQ_TERM_SAT;
@@ -2851,10 +2998,52 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 	 * every %b item whether or not an attempt reaches it and Bi is
 	 * the pair's longest span, so short actual spans still pay the
 	 * pair maximum — small repeated blocks keep Bi at the block
-	 * span (ad5/ac5/ac6). */
+	 * span (ad5/ac5/ac6).
+	 *
+	 * FIX13: that capture audit priced ONE compare per reaching
+	 * split/start. A REPEATED backreference to a %b-containing
+	 * capture compares once per OCCURRENCE, and W added only the
+	 * capture's mandatory minimum per occurrence (%b contributing
+	 * 2): "(a%b())" .. ("%1" x600) .. "z" over ("a(c^664)") x1200
+	 * charged 4,614,725 (literal F * W = 1200 x 3008 = 3,609,600,
+	 * W = 1208 + 600 x 3; base 50,101 + analysis 154,624 + scan
+	 * 800,400; starts floor F * S/16 = 49,950 at S = 666) fitting
+	 * the frame budget while each start captured a 667-byte block
+	 * and compared it up to 600 times — 152.7 ms/frame and the
+	 * same for a gmatch first iteration, measured pre-FIX13 on
+	 * this machine; sequential k = 2 "(a%b()%b())" .. ("%1" x300)
+	 * 96.1 ms at a fitting 3,465,750; load-scaled ("a(c^220)")
+	 * x4500 with ("%1" x2000) fitting load at 46,615,493 and
+	 * burning 640 ms. W now charges each backreference to a
+	 * capture containing %b (directly, nested, or through an
+	 * inner backreference) at the capture's subject-bounded
+	 * length min(nEff, fixed parts + sum of Bi over the %b items
+	 * inside the capture) per occurrence, not the minimum —
+	 * probe capture length 1 + 666 = 667, W = 1208 + 600 x 667 =
+	 * 401,408, literal 481,689,600, total 482,694,725, rejected
+	 * pre-delegation at both budgets; the sequential capture
+	 * sums both spans (1 + 334 + 334 = 669, W = 201,312). Bi is
+	 * the exact span the balance scan already computed per
+	 * distinct pair (occurrences summed, no new subject scans,
+	 * scan charge unchanged; >8 pairs / alloc failure price
+	 * every item at the fallback bound, an uncomputed width at
+	 * nEff). The min(nEff, ...) cap is the capture-in-subject
+	 * bound, so a many-%b capture over a small subject still
+	 * passes and small repeated blocks pay the block span per
+	 * occurrence, not the subject (proof ae5); the anchored
+	 * W/16 floor and the segment product wf = max(W, S) carry
+	 * the same W, and gmatch pays it in c1/firstTerm like the
+	 * literal term (later iterations consume subject per match,
+	 * so their compares are bounded by the subject they walk).
+	 * Captures without %b keep the FIX8/FIX9 charge exactly. */
 	uint64_t width = (uint64_t) plenEff;
 	if (hasBackref && n) {
-		width = _luaQExpandedWidth(items, n, plenEff);
+		/* FIX13: balPairs/balanceFallbackWidth carry the Bi the
+		 * balance block above computed (widths 0 when it did not
+		 * run — saturated / scan-tripped / candidate-overflow,
+		 * whose terms dominate; the walk then bounds a
+		 * %b-containing capture by nEff) */
+		width = _luaQExpandedWidth(items, n, plenEff, balPairs, nBalPairs, balanceFallbackWidth, nEff);
 	}
 	if (!saturated && !scanTrip && !(ninst == 0 && candOverflow)) {
 		/* FIX11/FIX12: candidate starts for the starts x S floor
@@ -3176,7 +3365,12 @@ static int _luaQuotaCoWrap(lua_State* lua) {
  *    divisor 1 — scaled-to-budget calibration; FIX8/FIX9 width
  *    W = #p + the bounded (maximum) or mandatory (minimum, for a
  *    variable capture) capture length of every backreference
- *    item — expanded per-attempt width; FIX9 also multiplies the
+ *    item — expanded per-attempt width; FIX13 charges a
+ *    backreference to a %b-containing capture at its
+ *    subject-bounded length min(subject, fixed + sum of Bi
+ *    inside the capture) per occurrence instead of the minimum
+ *    (a repeated backreference repeats the compare); FIX9 also
+ *    multiplies the
  *    dangerous-segment partitions term by W, partitions x attempt
  *    width instead of max(partitions, literal)); gmatch
  *    wraps the returned iterator so every step is charged, the full

@@ -111,7 +111,20 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    the bare floor S/16 and the per-iteration balance floor
  *    max(Rb, S)/16; S >= B with equality for one %b item, so
  *    single-item charges are unchanged, and occurrences reuse the
- *    per-pair scans (no new subject scans). Subject scans are cached per distinct
+ *    per-pair scans (no new subject scans). Since FIX13 a
+ *    backreference to a capture containing %b charges the
+ *    capture's subject-bounded length min(subject, fixed parts +
+ *    sum of Bi over the %b items inside the capture) per
+ *    backreference occurrence in W, not its mandatory minimum:
+ *    "(a%b())" .. ("%1" x600) .. "z" over ("a(c^664)") x1200
+ *    charged 4,614,725 fitting the frame budget (W added the
+ *    minimum 3 per %1; the starts floor priced one span) while
+ *    each start compared a captured 667-byte block up to 600
+ *    times, 152.7 ms/frame measured pre-FIX13; W = 1208 +
+ *    600 x 667 = 401,408 now rejects pre-delegation. Nested
+ *    captures and inner backreferences propagate the bound;
+ *    captures without %b keep the FIX8/FIX9 charge. Subject
+ *    scans are cached per distinct
  *    (bitmap, count) shape (at most 8; the 9th saturates) and the
  *    instance list is capped (1024; beyond saturates) — a conservative
  *    worst case, so some fast
@@ -145,7 +158,8 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    1124 ms at load; FIX9 charges a VARIABLE capture's mandatory
  *    MINIMUM length instead of 0 ("(b*"..a^295..")".."(%1)":rep(147)
  *    .."b" fit the load budget at F*#pattern while every %1 compared
- *    the mandatory 295 bytes, 1128 ms at load); plain find keeps
+ *    the mandatory 295 bytes, 1128 ms at load; FIX13 above
+ *    for a %b-containing capture); plain find keeps
  *    F*#needle/16, lmemfind being genuinely faster per compare)
  *    where F counts the subject bytes of the GATE
  *    item — the first mandatory CHAR item (quant 0 or '+') after

@@ -370,22 +370,66 @@ Every Lua engine context in this fork is bounded (engine side:
     scan + compare is at most ~2`B` per reaching split against
     partitions × `B` charged, partitions ≥ reaching splits, and
     scan/memcmp bytes run far faster than the recursive item steps
-    `W` is calibrated on (proof ab4/ab6 pin both sides). The capture
+    `W` is calibrated on (proof ab4/ab6 pin both sides).
+    **Since FIX13 `W` charges a backreference to a capture
+    containing `%b` at the capture's subject-bounded length per
+    occurrence, not its minimum**: that audit priced ONE compare
+    per reaching split/start, but a REPEATED backreference
+    compares once per occurrence — `"(a%b())" .. ("%1" ×600) ..
+    "z"` over (`a(c^664)`) ×1200 charged 4,614,725 total
+    (literal `F × W` = 3,609,600 with `W` = 1208 + 600×3, the
+    capture minimum; base 50,101 + analysis 154,624 + scan
+    800,400; starts floor `F × S/16` = 49,950 at `S` = 666)
+    fitting the frame budget, while each start captured a
+    667-byte block and compared it up to 600 times:
+    **152.7 ms/frame, gmatch first iteration the same**
+    (measured pre-FIX13; sequential k = 2 capture
+    `"(a%b()%b())" .. ("%1" ×300)` 96.1 ms at a fitting
+    3,465,750, nested `((a%b()))` + `%2`×600 159.6 ms at
+    4,617,381, load-scaled 46,615,493 fitting load and
+    640 ms). The per-occurrence charge is
+    `min(nEff, fixed parts + Σ Bi over the %b items inside the
+    capture)` — `Bi` the exact span of each item's pair,
+    occurrences summed, distinct pairs still scanned once each
+    (no new scans, scan charge unchanged; >8 pairs / alloc
+    failure price every item at the fallback bound, an
+    uncomputed width at `nEff`), propagated through nested
+    captures and inner backreferences (`(a%b())(%1)%2` prices
+    `%2` at the same bound). Probe: capture length 1 + 666 =
+    667, `W` = 1208 + 600×667 = 401,408, literal 481,689,600,
+    total 482,694,725, rejected pre-delegation at both budgets;
+    the sequential capture sums both spans (1 + 334 + 334 =
+    669). The `min(nEff, …)` cap is the capture-in-subject
+    bound itself, so a many-`%b` capture over a small subject
+    still passes and small repeated blocks pay the block span
+    per occurrence, not the subject (proof ae5); the anchored
+    `W/16` floor, the segment product `wf = max(W, S)` and
+    gmatch c1 carry the same `W`. Captures without `%b` keep
+    the FIX8/FIX9 bounded-max / variable-minimum charge
+    exactly. The capture
     lengths come from a single O(#items) walk that runs only when
     the pattern has a backreference (no-backref patterns keep
-    `W = #pattern` exactly): every frame tracks BOTH a maximum and a
-    mandatory minimum — CHAR quant 0: min+1/max+1, `?`: min+0/max+1,
-    `+`: min+1 and VARIABLE, `*`/`-`: min+0 and VARIABLE, `%b`:
-    min+2 and VARIABLE, `%f`/`$` zero-width; `()` position captures
+    `W = #pattern` exactly): every frame tracks a maximum, a
+    mandatory minimum and a subject-bounded length with a
+    contains-`%b` flag — CHAR quant 0: min+1/max+1/bounded+1,
+    `?`: min+0/max+1/bounded+1, `+`: min+1/bounded+1 and
+    VARIABLE, `*`/`-`: min+0/bounded+0 and VARIABLE (a
+    quantified run's excess is priced by the segment
+    partitions), `%b`: min+2/bounded+`Bi`/contains-`%b` and
+    VARIABLE, `%f`/`$` zero-width; `()` position captures
     consume a capture number but push NO frame and are never backref
     targets (the parser consumes both parens, so no `)` item
     follows — a frame would never pop and would desynchronize the
     stack; numbers > 9 are not backref targets either); nested
-    captures accumulate (on close the child's minimum always adds to
-    the parent minimum, its maximum when bounded — `((a^25)%2)` has
-    capture1 length 50, `((b*a^20)%2)` capture1 minimum 40); a `%k`
-    to a closed capture adds its maximum (bounded) or minimum
-    (variable) to `W`, and a `%k` to a position/unclosed/unknown
+    captures accumulate (on close the child's minimum and
+    subject-bounded length always add to the parent's, its
+    maximum when bounded — `((a^25)%2)` has capture1 length 50,
+    `((b*a^20)%2)` capture1 minimum 40); a `%k` to a closed
+    capture adds to `W` its subject-bounded length
+    `min(nEff, …)` when it contains `%b` (FIX13, per
+    occurrence, never less than its minimum), else its maximum
+    (bounded) or minimum (variable), and a `%k` to a
+    position/unclosed/unknown
     capture adds 0 and marks the enclosing capture VARIABLE
     (invalid/unfinished backrefs error cheaply in stock Lua on first
     reach, and the delegation keeps stock's own error). All length additions saturate; the open-capture stack is
@@ -1337,6 +1381,50 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
     multi-`%b` small blocks ×200 exact, 9 pairs sequential on
     the fallback bound. ac5/ac6 fixtures run unchanged in the
     same suite (single-`%b` charges are exactly FIX11's).
+
+- **ae. repeated backref to a `%b`-containing capture (FIX13)**
+  — the re-review HOLD: repeated backreference × capture-`%b`
+  compare. The FIX10–FIX12 audit priced ONE compare per
+  reaching split/start, but a repeated backreference compares
+  per OCCURRENCE and `W` added only the capture minimum per
+  occurrence: `"(a%b())" .. ("%1" ×600) .. "z"` over
+  (`a(c^664)`) ×1200 charged 4,614,725 fitting the frame
+  budget and burned **152.7 ms/frame, gmatch first iteration
+  the same** (measured pre-FIX13); sequential k = 2 capture
+  96.1 ms at 3,465,750, nested `%2` 159.6 ms at 4,617,381,
+  load-scaled 46,615,493 fitting load and **640 ms**. `W` now
+  charges each backreference to a capture containing `%b`
+  (directly, nested, or through an inner backreference) at
+  `min(nEff, fixed parts + Σ Bi inside the capture)` per
+  occurrence (`Bi` exact per distinct pair, no new scans):
+  - **ae1** HOLD shape frame containment: 20/20 quota errors,
+    pre-delegation rejection (capture length 667, `W` =
+    401,408, literal 481,689,600, total 482,694,725);
+  - **ae2** load-scaled containment find/match/gsub/
+    gmatch-first: `rc -4` each (capture length 223, `W` =
+    450,008, total 2,026,615,493), good load after;
+  - **ae3** gmatch audit: first-iteration frame containment
+    20/20 (the charge lands in c1), plus sequential k = 2
+    capture frame containment 20/20 (capture length
+    1 + 334 + 334 = 669, `W` = 201,312, total 242,505,750)
+    and nested `%2` frame containment 20/20 (`W` = 401,410,
+    total 482,697,381);
+  - **ae4** scaled FITTING frame+load: (`a(c^664)`) ×120 with
+    `%1`×30, total 2,503,111 of 5M, 20/20 exact zero quota;
+    load ×1200, total 24,952,734 of 50M, `rc 0` exact (sized
+    ~50% of each budget; an `nEff`-per-occurrence width would
+    reject both, compare bytes charged at the `W` /1 rate);
+  - **ae5** legitimate small-block fidelity, frame callback,
+    zero errors, 12 exact checks: capture-`%b` backreference,
+    gmatch small blocks ×200 exact, sequential k = 2 capture,
+    nested `%2`, inner-backreference propagation, multiple
+    pairs in one capture, open==close capture, 9 pairs in one
+    capture on the fallback bound with the `min(nEff, Σ Bi)`
+    cap passing side, fixed-suffix capture, no-open nil,
+    anchored single huge span capture+backref, gsub small
+    blocks. aa7/ab7/ac6/ad5 fixtures run unchanged in the
+    same suite (captures without `%b` keep the FIX8/FIX9
+    charge).
 
 The wave-2 proof (`proof.mjs` family) continues to run unchanged as a
 regression gate.
@@ -2336,6 +2424,89 @@ FIX12 directly (redistributed without an executor round, as
 instructed) and ran every gate; no executor diff was audited
 because none was produced.
 
+## FIX13 measured gate run (2026-12-29, same machine/toolchain: nobara-pc, emcc 7.0.5, node v25.4.0)
+
+This round covers the FIX13 re-review HOLD — repeated
+backreference × capture-`%b` compare: the FIX10–FIX12 audit
+priced ONE compare per reaching split/start, but a repeated
+backreference compares per OCCURRENCE and `W` added only the
+capture's mandatory minimum per occurrence.
+`"(a%b())" .. ("%1" ×600) .. "z"` over (`a(c^664)`) ×1200
+charged 4,614,725 total (literal `F × W` = 3,609,600 with
+`W` = 1208 + 600×3; base 50,101 + analysis 154,624 + scan
+800,400; starts floor `F × S/16` = 49,950 at `S` = 666)
+fitting the frame budget while each start captured a
+667-byte block and compared it up to 600 times (**152.7
+ms/frame and gmatch first iteration**, measured pre-FIX13 on
+this machine, probe before the fix; sequential k = 2 capture
+96.1 ms at a fitting 3,465,750, nested `%2` 159.6 ms at
+4,617,381, load-scaled 46,615,493 fitting the load budget
+and burning **640 ms at load**). `W` now charges each
+backreference to a capture containing `%b` (directly, nested,
+or through an inner backreference) at the capture's
+subject-bounded length `min(nEff, fixed parts + Σ Bi over
+the %b items inside the capture)` per occurrence, not the
+minimum (`Bi` exact per distinct pair, occurrences summed,
+no new subject scans; >8 pairs / alloc failure price every
+item at the fallback bound). Probe capture length 1 + 666 =
+667, `W` = 401,408, literal 481,689,600, total 482,694,725,
+rejected pre-delegation at both budgets.
+
+**Build**: `source ~/emsdk/emsdk_env.sh && bash
+mgba-splitscreen/web/build.sh` exit 0; wasm **1,215,131 B**
+(+794 B over the FIX12 1,214,337), js 73,316 B (unchanged).
+
+**Node quota proof** (`quota-proof-node.mjs`, scenarios a–ae,
+2 clean runs, both exit 0; run 1 / run 2):
+
+| Scenario | Measured |
+| --- | --- |
+| ae1 | frame HOLD shape rotate find/match/gsub: **20/20 quota, 2.41 / 2.49 ms/frame** (was 152.7 ms at a fitting 4,614,725 charge) |
+| ae2 | load-scaled find/match/gsub/gmatch-first: **`rc -4` each, 3.46–3.54 / 3.66–4.33 ms** (was 640 ms), good load after `rc 0` |
+| ae3 | gmatch frame first-iteration: **20/20 quota, 2.36 / 2.62 ms/frame** (was 152.7 ms); sequential k = 2 frame: **20/20 quota, 2.31 / 2.98 ms/frame** (was 96.1 ms); nested `%2` frame: **20/20 quota, 2.39 / 2.84 ms/frame** (was 159.6 ms) |
+| ae4 | scaled FITTING frame (total 2,503,111 of 5M): **20/20 exact, 0 quota errors, 2.90 / 3.42 ms/frame**; load (24,952,734 of 50M): **`rc 0` exact, 25.15–27.51 / 26.24–29.32 ms** |
+| ae5 | small-block fidelity **12/12 exact, 0 errors** (capture backref, gmatch ×200 blocks, sequential k = 2, nested `%2`, inner-backref propagation, multiple pairs, open==close, 9 pairs fallback + cap, fixed suffix, no-open, anchored huge span, gsub) |
+| ac5/ac6/ad5 | fixtures unchanged: 5000 × `a(c^40)z` **5000/5000 exact, 4.60 / 9.89 ms**, 5000 × `(c^40)` pure `%b()` **5000/5000 exact, 4.07 / 6.07 ms**; ac6 **12/12**, ad5 **10/10** — 0 failed, 0 errors |
+| s, v6, w8, x7, z6, aa7, ab7 | **94/94**, **9/9**, **11/11**, **21/21**, **12/12**, **8/8**, **12/12** — 0 failed, 0 errors (both runs; no a–ad scenario broke) |
+| rest a–ae | full suite asserted `all scenarios a-ae passed` in both clean runs, exit 0 both |
+
+**Socket node** (`socket-node.mjs`, unmodified): exit 0,
+`sandbox_ok 1, surface_ok 1`. **Wave-2 counter**
+(`proof-node.mjs`): exit 0, counter **0→601/600**.
+
+**Socket E2E** (arcade, `FORK_WEB_DIR` = this worktree, dist
+copies the 1,215,131 B wasm / 73,316 B js measured above):
+PASS exit 0, 2 runs — pingMs 795.9 / 796.0 (rttAvg
+15.92 / 15.92 ms), bwMs 144.2 / 144.0 (1.73 / 1.74 MiB/s),
+counters hostSent 478, hostRecv 275912, guestSent 275912,
+guestRecv 478, hostEof 2, errors 0, reconnect 16/15/15/16
+exact in both runs.
+
+**Honest scope notes**: (1) captures without `%b` charge
+exactly what FIX12 charged (bounded maximum / variable
+minimum), and patterns without a backreference keep
+`W = plenEff`; occurrences reuse the per-pair width scans,
+so the estimator runs no new subject scans and the scan
+charge is unchanged. (2) The subject-bounded capture length
+is conservative in the documented direction: `Bi` is the
+pair's longest span in the subject, so a capture whose
+actual span is shorter still pays the pair maximum per
+backreference occurrence, and a quantified CHAR inside the
+capture contributes only its minimum to the bound (its run
+excess is priced by the segment partitions); the
+`min(nEff, …)` cap is the capture-in-subject bound itself,
+and ae5/ac5/ac6/ad5 pin the passing side (small repeated
+blocks, anchored huge span, many-`%b` capture over a small
+subject). Compare bytes are charged at the `W` item-step
+rate /1, so the ae4 scaled fitting shapes run far inside
+both deadlines — the pin is exactness (`Bi`, not `nEff`,
+per occurrence), not calibration tightness. (3) Executor:
+opencode's weekly usage limit was already known to be
+exhausted, so the coordinator implemented FIX13 directly
+(redistributed without an executor round, as instructed)
+and ran every gate; no executor diff was audited because
+none was produced.
+
 ## Third-party attribution (MIT)
 
 
@@ -2429,7 +2600,16 @@ source comment at the adapted functions.
   shorter than the pair maximum `Bi` (no reachability tracking,
   like `W`; the proof's ad5/ac5/ac6 pin the passing side:
   repeated small blocks, the `min(nEff, …)` cap over a small
-  subject, anchored/single-start huge spans) (the proof's x7 pins the small/anchored
+  subject, anchored/single-start huge spans); **since FIX13**
+  a repeated backreference to a `%b`-containing capture is
+  charged the capture's subject-bounded length
+  `min(nEff, fixed + Σ Bi inside the capture)` per occurrence
+  in `W` even when few starts actually reach the backrefs or
+  the captured span is shorter than the pair maximum `Bi`
+  (no reachability tracking, like `W`; the proof's ae5 pins
+  the passing side: small repeated blocks, the
+  `min(nEff, …)` cap over a small subject, anchored huge
+  span) (the proof's x7 pins the small/anchored
   passing sides; w8's 5000-byte PATTERN needle passes a load at
   `5000×5000` = 25M but the same call is now legitimately
   rejectable in a 5M frame); a pattern find/match/gsub/gmatch over a

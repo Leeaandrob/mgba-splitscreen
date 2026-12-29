@@ -148,6 +148,23 @@
 // per-iteration balance floor max(Rb, S)/16; contained in frames,
 // at load and through gmatch incl. a segment variant, scaled
 // fitting shapes pinned exact on both budgets, and multi-%b
+// fidelity exact incl. the min(nEff, ...) cap passing side),
+// plus the FIX13 repeated-backref capture-%b width (ae: the
+// FIX10-FIX12 audit priced ONE compare per reaching split/start,
+// but a repeated backreference compares per OCCURRENCE and W
+// added only the capture minimum per occurrence —
+// "(a%b())" .. ("%1" x600) .. "z" over ("a(c^664)") x1200
+// charged 4,614,725 fitting the frame budget and burned
+// 152.7 ms/frame, gmatch first iteration the same, sequential
+// k = 2 capture 96.1 ms, load-scaled 46,615,493 fitting load
+// and 640 ms; W now charges each backreference to a capture
+// containing %b — directly, nested, or through an inner
+// backreference — at the capture's subject-bounded length
+// min(nEff, fixed parts + sum of Bi over the %b items inside
+// the capture) per occurrence, Bi exact per distinct pair with
+// no new scans; contained in frames, at load and through
+// gmatch incl. sequential/nested variants, scaled fitting
+// shapes pinned exact on both budgets, and small-block
 // fidelity exact incl. the min(nEff, ...) cap passing side).
 // Synthetic scripts only, no ROM.
 //
@@ -5118,7 +5135,363 @@ export async function runQuotaProof(Module, syntheticSource) {
       }
     }
 
-    result.asserts = 'all scenarios a-ad passed';
+    // ---- ae. FIX13: repeated backref to a %b-containing capture ----
+    {
+      // The FIX13 re-review HOLD: repeated backreference x
+      // capture-%b compare. The FIX10-FIX12 audit priced ONE
+      // compare per reaching split/start (scan + compare ~2B/S),
+      // but a repeated backreference compares once per
+      // OCCURRENCE and W added only the capture's mandatory
+      // minimum per occurrence (%b contributing 2):
+      // "(a%b())" .. ("%1" x600) .. "z" over ("a(c^664)") x1200
+      // charged 4,614,725 total (literal F * W = 1200 x 3008 =
+      // 3,609,600, W = 1208 + 600 x 3; base 50,101 + analysis
+      // 154,624 + scan 800,400; starts floor F * S/16 = 49,950
+      // at S = 666) fitting the frame budget, while each start
+      // captured a 667-byte block and compared it up to 600
+      // times against the following identical blocks:
+      // 155-184 ms/frame (152.7 ms measured pre-FIX13 on this
+      // machine, probe before the fix; gmatch first iteration
+      // the same; sequential k = 2 "(a%b()%b())" .. ("%1" x300)
+      // over ("a(c^332)(c^332)") x1200 charged 3,465,750 and
+      // burned 96.1 ms; nested "((a%b()))" .. ("%2" x600)
+      // charged 4,617,381 and burned 159.6 ms; load-scaled
+      // ("a(c^220)") x4500 with ("%1" x2000) charged 46,615,493
+      // fitting the load budget and burned 640 ms at load).
+      // FIX13: W charges each backreference to a capture
+      // containing %b (directly, nested, or through an inner
+      // backreference) at the capture's subject-bounded length
+      // min(nEff, fixed parts + sum of Bi over the %b items
+      // inside the capture) per occurrence, not the minimum —
+      // Bi the exact span of each item's pair, occurrences
+      // summed, distinct pairs still scanned once (no new
+      // scans; >8 pairs / alloc failure price every item at
+      // the fallback bound). Probe: capture length 1 + 666 =
+      // 667, W = 1208 + 600 x 667 = 401,408, literal
+      // 481,689,600, total 482,694,725 — rejected
+      // pre-delegation at both budgets. The min(nEff, ...) cap
+      // is the capture-in-subject bound (ae5 pins the passing
+      // side); small blocks keep Bi at the block span.
+      // Captures without %b keep the FIX8/FIX9 charge exactly.
+
+      const aeFrame = (label, setup) => {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          ...setup,
+          'ae_exact = 0',
+          'callbacks:add("frame", function()',
+          '  local v = (frame_n or 0) + 1',
+          '  frame_n = v',
+          '  local op = (v - 1) % 3',
+          '  if op == 0 then',
+          '    if big:find(pat) == nil then ae_exact = ae_exact + 1 end',
+          '  elseif op == 1 then',
+          '    if string.match(big, pat) == nil then ae_exact = ae_exact + 1 end',
+          '  else',
+          '    local g, n = string.gsub(big, pat, "x")',
+          '    if n == 0 and #g == #big then ae_exact = ae_exact + 1 end',
+          '  end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const out = {
+          hostFrames: readGlobal('host_frames'),
+          exact: readGlobal('ae_exact'),
+          quotaErrors: stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore,
+          errors: stat(STAT.ERROR_COUNT) - errBefore,
+          code: stat(STAT.LAST_ERROR_CODE),
+          ms20, msPerFrame: ms20 / 20,
+        };
+        expect(out.hostFrames >= 20, `scenario ${label}: frames must keep advancing`, out);
+        expect(ms20 < 1000, `scenario ${label}: inside the 50 ms/frame deadline`, out);
+        return out;
+      };
+      const aeContained = (label, out) => {
+        expect(out.quotaErrors === 20,
+          `scenario ${label}: every frame must end in a quota error (20/20)`, out);
+        expect(out.errors === 20, `scenario ${label}: 20 quota errors / 20 frames`, out);
+        expect(out.code === ERR.QUOTA_INSTR,
+          `scenario ${label}: error code should be quota-instructions`, out);
+      };
+      const aeFitting = (label, out) => {
+        expect(out.exact === 20,
+          `scenario ${label}: every scaled call must return the exact nil/0 result`, out);
+        expect(out.quotaErrors === 0 && out.errors === 0,
+          `scenario ${label}: a scaled-to-budget call must fit the frame budget AND deadline`, out);
+      };
+      const aeLoads = (label, setup, contained, withGmatch) => {
+        const ops = [
+          ['find', contained ? 'return big:find(pat)'
+            : 'ae_ok = (big:find(pat) == nil) and 1 or 0'],
+          ['match', contained ? 'return string.match(big, pat)'
+            : 'ae_ok = (string.match(big, pat) == nil) and 1 or 0'],
+          ['gsub', contained ? 'local g, n = string.gsub(big, pat, "x") return g, n'
+            : 'local g, n = string.gsub(big, pat, "x") ae_ok = (n == 0 and #g == #big) and 1 or 0'],
+        ];
+        if (withGmatch) {
+          ops.push(['gmatch-first', contained ? 'local it = big:gmatch(pat) return it()'
+            : 'local it = big:gmatch(pat) ae_ok = (it() == nil) and 1 or 0']);
+        }
+        const loads = {};
+        for (const [op, tail] of ops) {
+          const t0 = performance.now();
+          const rc = restart([...setup, tail].join('\n'));
+          const loadMs = performance.now() - t0;
+          expect(loadMs < 500,
+            `scenario ${label} (${op}): inside the 500 ms load deadline`, { rc, loadMs });
+          if (contained) {
+            expect(rc === -4,
+              `scenario ${label} (${op}): the load must fail contained`, { rc, loadMs });
+            const code = stat(STAT.LAST_ERROR_CODE);
+            expect(code === ERR.QUOTA_INSTR,
+              `scenario ${label} (${op}): quota-instructions classification`, { code });
+            loads[op] = { loadRc: rc, loadMs, lastErrorCode: code };
+          } else {
+            const ok = readGlobal('ae_ok');
+            expect(rc === 0, `scenario ${label} (${op}): the scaled load must fit`, { rc, loadMs });
+            expect(ok === 1, `scenario ${label} (${op}): exact nil/0 result`, { ok });
+            loads[op] = { loadRc: rc, loadMs, exact: ok };
+          }
+        }
+        if (contained) {
+          const msg = copyLastError();
+          expect(msg.text.includes('MGS_QUOTA') && msg.text.includes('instruction'),
+            `scenario ${label}: the message must carry the MGS_QUOTA marker`, msg);
+          expect(load('ae_after = 5') === 0,
+            `scenario ${label}: a good load must succeed right after (host alive)`);
+          expect(readGlobal('ae_after') === 5,
+            `scenario ${label}: the good load must have actually run`);
+        }
+        return loads;
+      };
+
+      // ae1: the HOLD shape, frame containment (was
+      // 152.7 ms/frame at a fitting 4,614,725 charge;
+      // rejection pre-delegation).
+      {
+        const out = aeFrame('ae1', [
+          'big = string.rep("a(" .. string.rep("c", 664) .. ")", 1200)',
+          'pat = "(a%b())" .. string.rep("%1", 600) .. "z"',
+        ]);
+        aeContained('ae1', out);
+        result.scenarios.ae1_backref_frame = {
+          probe: 'rotate find/match/gsub of "(a%b())"..("%1" x600).."z" over ("a(c^664)") x1200, DEFAULT quota (was 152.7 ms/frame)',
+          charge: 'capture length 1 + Bi 666 = 667; W = 1208 + 600 x 667 = 401408; literal 1200 x 401408 = 481689600; total 482694725 > 5M (old W = 3008, total 4614725 fit)',
+          ...out,
+        };
+      }
+
+      // ae2: load containment on the load-scaled shape,
+      // find/match/gsub/gmatch-first (was 640 ms at load
+      // under a fitting 46,615,493 charge).
+      {
+        const loads = aeLoads('ae2', [
+          'local big = string.rep("a(" .. string.rep("c", 220) .. ")", 4500)',
+          'local pat = "(a%b())" .. string.rep("%1", 2000) .. "z"',
+        ], true, true);
+        result.scenarios.ae2_backref_load = {
+          probe: 'top-level find/match/gsub/gmatch-first of "(a%b())"..("%1" x2000).."z" over ("a(c^220)") x4500 (load 50M/500 ms, was 640 ms)',
+          charge: 'capture length 1 + Bi 222 = 223; W = 4008 + 2000 x 223 = 450008; literal 4500 x 450008 = 2025036000; total 2026615493 > 50M (old total 46615493 fit)',
+          loads,
+        };
+      }
+
+      // ae3: gmatch audit — first-iteration frame containment
+      // of the HOLD shape (was 152.7 ms; W lands in c1 via the
+      // literal term), plus the sequential k = 2 capture
+      // (capture sums both Bi: 1 + 334 + 334 = 669; was
+      // 96.1 ms at a fitting 3,465,750) and the nested %2
+      // capture (bound propagates through the outer capture;
+      // was 159.6 ms at a fitting 4,617,381), frame rotate.
+      {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'big = string.rep("a(" .. string.rep("c", 664) .. ")", 1200)',
+          'pat = "(a%b())" .. string.rep("%1", 600) .. "z"',
+          'callbacks:add("frame", function() local it = big:gmatch(pat) local v = it() end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const out = {
+          hostFrames: readGlobal('host_frames'),
+          quotaErrors: stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore,
+          errors: stat(STAT.ERROR_COUNT) - errBefore,
+          code: stat(STAT.LAST_ERROR_CODE),
+          ms20, msPerFrame: ms20 / 20,
+        };
+        expect(out.hostFrames >= 20, 'scenario ae3: frames must keep advancing', out);
+        expect(ms20 < 1000, 'scenario ae3: inside the 50 ms/frame deadline', out);
+        expect(out.quotaErrors === 20 && out.errors === 20,
+          'scenario ae3: every gmatch first iteration must end in a quota error (20/20)', out);
+        expect(out.code === ERR.QUOTA_INSTR,
+          'scenario ae3: error code should be quota-instructions', out);
+        result.scenarios.ae3_gmatch_frame = {
+          probe: 'gmatch "(a%b())"..("%1" x600).."z" over ("a(c^664)") x1200, first iteration per frame, DEFAULT quota (was 152.7 ms)',
+          charge: 'c1 literal 481689600 > 5M (W = 401408 per-occurrence capture length)',
+          ...out,
+        };
+        const seq = aeFrame('ae3-seq', [
+          'big = string.rep("a(" .. string.rep("c", 332) .. ")(" .. string.rep("c", 332) .. ")", 1200)',
+          'pat = "(a%b()%b())" .. string.rep("%1", 300) .. "z"',
+        ]);
+        aeContained('ae3-seq', seq);
+        result.scenarios.ae3_sequential_k2_frame = {
+          probe: 'rotate find/match/gsub of "(a%b()%b())"..("%1" x300).."z" over ("a(c^332)(c^332)") x1200, DEFAULT quota (was 96.1 ms/frame)',
+          charge: 'capture length 1 + Bi 334 + Bi 334 = 669 (sum Bi inside capture); W = 612 + 300 x 669 = 201312; literal 241574400; total 242505750 > 5M (old total 3465750 fit)',
+          ...seq,
+        };
+        const nested = aeFrame('ae3-nested', [
+          'big = string.rep("a(" .. string.rep("c", 664) .. ")", 1200)',
+          'pat = "((a%b()))" .. string.rep("%2", 600) .. "z"',
+        ]);
+        aeContained('ae3-nested', nested);
+        result.scenarios.ae3_nested_backref_frame = {
+          probe: 'rotate find/match/gsub of "((a%b()))"..("%2" x600).."z" over ("a(c^664)") x1200, DEFAULT quota (was 159.6 ms/frame)',
+          charge: 'capture2 length 667 propagated nested; W = 1210 + 600 x 667 = 401410; literal 481692000; total 482697381 > 5M (old total 4617381 fit)',
+          ...nested,
+        };
+      }
+
+      // ae4: scaled FITTING, frame + load (exactness pin for
+      // the per-occurrence Bi charge: sized ~50% of each
+      // budget, the matcher really captures and compares the
+      // 667-byte block at every start, and an nEff-per-
+      // occurrence width would reject both shapes outright;
+      // compare bytes are charged at the W item-step rate /1,
+      // so zero quota errors with wide deadline margin is the
+      // expected side, like the FIX8 scaled pins).
+      {
+        const out = aeFrame('ae4', [
+          'big = string.rep("a(" .. string.rep("c", 664) .. ")", 120)',
+          'pat = "(a%b())" .. string.rep("%1", 30) .. "z"',
+        ]);
+        aeFitting('ae4', out);
+        result.scenarios.ae4_backref_scaled_frame = {
+          probe: 'rotate find/match/gsub of "(a%b())"..("%1" x30).."z" over ("a(c^664)") x120, DEFAULT quota',
+          charge: 'F = 120; W = 68 + 30 x 667 = 20078; literal 2409360; total 2503111 of 5M (base 5007 + analysis 8704 + scan 80040 + literal)',
+          ...out,
+        };
+        const loads = aeLoads('ae4', [
+          'local big = string.rep("a(" .. string.rep("c", 664) .. ")", 1200)',
+          'local pat = "(a%b())" .. string.rep("%1", 30) .. "z"',
+        ], false, false);
+        result.scenarios.ae4_backref_scaled_load = {
+          probe: 'top-level find/match/gsub of "(a%b())"..("%1" x30).."z" over ("a(c^664)") x1200 (load 50M/500 ms)',
+          charge: 'F = 1200; W = 20078; literal 24093600; total 24952734 of 50M',
+          loads,
+        };
+      }
+
+      // ae5: legitimate small-block fidelity (frame callback,
+      // exact results, zero errors) — capture-%b backref
+      // match, gmatch small blocks at scale, sequential k = 2
+      // capture, nested %2, inner-backreference propagation
+      // ("(a%b())(%1)%2"), multiple pairs in one capture,
+      // open==close capture, 9 pairs in one capture on the
+      // fallback bound with the min(nEff, sum Bi) cap passing
+      // side (uncapped fallback sum 9 x 55 = 495 per %1 over a
+      // 55-byte subject; capped at 55 it passes exact),
+      // fixed-suffix capture, no-open nil, anchored single
+      // huge span capture+backref, gsub small blocks.
+      // aa7/ab7/ac6/ad5 fixtures run unchanged in this suite
+      // (captures without %b keep the FIX8/FIX9 charge).
+      {
+        const rc = restart([
+          'ae5_checks = 0',
+          'ae5_failed = 0',
+          'local function ok(cond)',
+          '  ae5_checks = ae5_checks + 1',
+          '  if not cond then ae5_failed = ae5_failed + 1 end',
+          'end',
+          'local function run()',
+          '  do',
+          '    local blk = "a(" .. string.rep("c", 40) .. ")"',
+          '    local f1, f2 = (blk .. blk .. "z"):find("(a%b())%1z")',
+          '    ok(f1 == 1 and f2 == 87)',
+          '  end',
+          '  do',
+          '    local blk = "a(" .. string.rep("c", 40) .. ")"',
+          '    local cnt, tot = 0, 0',
+          '    for m in string.rep(blk .. blk, 200):gmatch("(a%b())%1") do cnt = cnt + 1 tot = tot + #m end',
+          '    ok(cnt == 200 and tot == 8600)',
+          '  end',
+          '  do',
+          '    local blk = "a(" .. string.rep("c", 40) .. ")(" .. string.rep("c", 40) .. ")"',
+          '    local f1, f2 = (blk .. blk .. "z"):find("(a%b()%b())%1z")',
+          '    ok(f1 == 1 and f2 == 171)',
+          '  end',
+          '  do',
+          '    local blk = "a(" .. string.rep("c", 40) .. ")"',
+          '    local f1, f2 = (blk .. blk .. "z"):find("((a%b()))%2z")',
+          '    ok(f1 == 1 and f2 == 87)',
+          '  end',
+          '  do',
+          '    local blk = "a(" .. string.rep("c", 40) .. ")"',
+          '    local f1, f2 = (blk .. blk .. blk .. "z"):find("(a%b())(%1)%2z")',
+          '    ok(f1 == 1 and f2 == 130)',
+          '  end',
+          '  do',
+          '    local f1, f2 = ("a[x]{y}a[x]{y}z"):find("(a%b[]%b{})%1z")',
+          '    ok(f1 == 1 and f2 == 15)',
+          '  end',
+          '  do',
+          '    local f1, f2 = ("acaacaz"):find("(%baa)%1z")',
+          '    ok(f1 == 1 and f2 == 7)',
+          '  end',
+          '  do',
+          '    local blk = "(x)[x]{x}<x>/x\\\\|x!@x#$x%^x&"',
+          '    local p = "(%b()%b[]%b{}%b<>%b/\\\\%b|!%b@#%b$%%b^&)%1z"',
+          '    local f1, f2 = (blk .. blk .. "z"):find(p)',
+          '    ok(f1 == 1 and f2 == 55)',
+          '  end',
+          '  do',
+          '    local blk = "(" .. string.rep("c", 40) .. ")aaaaa"',
+          '    local f1, f2 = (blk .. blk):find("(%b()aaaaa)%1")',
+          '    ok(f1 == 1 and f2 == 94)',
+          '  end',
+          '  do',
+          '    ok(string.rep("a", 1000):find("(a%b())%1z") == nil)',
+          '  end',
+          '  do',
+          '    local blk = "(" .. string.rep("c", 400000) .. ")"',
+          '    local f1, f2 = (blk .. blk):find("^(%b())%1")',
+          '    ok(f1 == 1 and f2 == 800004)',
+          '  end',
+          '  do',
+          '    local blk = "a(" .. string.rep("c", 40) .. ")"',
+          '    local g, n = string.gsub(string.rep(blk .. blk .. "z", 100), "(a%b())%1z", "x")',
+          '    ok(n == 100 and #g == 100)',
+          '  end',
+          'end',
+          'callbacks:add("frame", function() run() ae5_ran = (ae5_ran or 0) + 1 end)',
+        ].join('\n'));
+        expect(rc === 0, 'scenario ae5: the fidelity script should load', { rc });
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        runFrames(1);
+        const checks = readGlobal('ae5_checks');
+        const failed = readGlobal('ae5_failed');
+        const ran = readGlobal('ae5_ran');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const errors = stat(STAT.ERROR_COUNT) - errBefore;
+        expect(ran === 1, 'scenario ae5: the fidelity frame callback must run', { ran });
+        expect(failed === 0 && checks === 12,
+          'scenario ae5: every FIX13 fidelity check must pass exactly (12 ok() calls)',
+          { checks, failed });
+        expect(quotaErrors === 0 && errors === 0,
+          'scenario ae5: legitimate shapes must record zero errors of any kind',
+          { quotaErrors, errors });
+        result.scenarios.ae5_legit_fidelity = {
+          ran: 'frame callback, 1 frame, DEFAULT quota',
+          checks, failed, quotaErrorCount: quotaErrors, errorCount: errors,
+        };
+      }
+    }
+
+    result.asserts = 'all scenarios a-ae passed';
     return result;
   } finally {
     if (watchdog) clearTimeout(watchdog);
