@@ -40,13 +40,31 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    the old block valid) when the charge exhausts the instruction budget.
  *    Denials surface as LUA_ERRMEM, which the engine re-labels as a
  *    quota-instructions error. Frees are never charged and never denied.
- *    Wrappers around collectgarbage, string.rep and table.concat charge
- *    for the C work of those functions up front (GC tracing is charged as
- *    live-heap-bytes/16; string.rep estimates the result size before the
- *    big allocation+memset) and check the wall-clock deadline. Host-side
- *    setup (luaL_openlibs, the socket prelude, compile in lua_load,
- *    coerce of host values, lua_close) runs at invokeDepth 0 and is never
- *    charged or denied.
+ *    Wrappers around the known heavy-C entry points additionally charge
+ *    their work BEFORE delegating and check the wall-clock deadline:
+ *    collectgarbage (live-heap-bytes/16 for 'collect'/'step'), string.rep
+ *    (estimated result size/16), string.find/match/gmatch/gsub (a pattern
+ *    charge model: base subject/16 + pattern/16, plus a backtracking term
+ *    computed by parsing the pattern into items and bounding the attempts
+ *    as binomial(R+E, E) summed over every matching subject run R (E =
+ *    quantified-item count), sequential dangerous segments multiplying —
+ *    a conservative worst case, so some fast
+ *    legitimate calls are rejected too; plain find charges the literal
+ *    scan shape; gmatch charges base at creation and every iterator step
+ *    through a wrapper closure (iterators created while no limit is armed
+ *    are analyzed lazily at their first iteration under an armed limit);
+ *    patterns over 16384 bytes are rejected
+ *    while a limit is armed), string.format (format + string arguments +
+ *    widest parsed width/precision, /16), string.byte (range/4),
+ *    string.pack/unpack/packsize (format + string arguments /16),
+ *    table.sort (n*ceil(log2(n+1)) comparisons plus a sampled string
+ *    length prefix term), table.move/insert/remove/unpack/concat
+ *    (element/shift counts), utf8.len/codepoint/offset (subject/16),
+ *    tonumber (string length/16) and rawequal (min string length/16).
+ *    Charges are capped at ~2x the limit; with limit 0 they only count.
+ *    Host-side setup (luaL_openlibs, the socket prelude, compile in
+ *    lua_load, coerce of host values, lua_close) runs at invokeDepth 0
+ *    and is never charged or denied.
  *
  *  - CPU (wall-clock deadline): every external invocation and every
  *    callback batch gets a deadline derived from the instruction limit:

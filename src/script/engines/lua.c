@@ -14,6 +14,8 @@
 #include <lualib.h>
 #include <lauxlib.h>
 
+#include <ctype.h>
+#include <string.h>
 #include <time.h>
 #ifndef _WIN32
 #include <sys/time.h>
@@ -693,6 +695,736 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
 	}
 }
 
+/* ---- Pattern-matching work estimator ----
+ *
+ * Lua's pattern matcher is backtracking C work that neither allocates
+ * nor runs VM instructions, so neither the allocator charge nor the
+ * count hook sees it (the re-review probe: string.find('^a*a*…*c$')
+ * over 'aaa…ab' ran >15 s per call with the quota never firing, and a
+ * plain-find loop over a 4 MiB subject ran 871 ms per frame). The
+ * find/match/gmatch/gsub wrappers below parse the pattern into items
+ * and estimate the worst-case number of match attempts BEFORE
+ * delegating, so a catastrophic shape is rejected up front. The model
+ * (documented in full in mgba-splitscreen/web/LUA_BRIDGE.md):
+ *
+ *   charge = base + term, base = n_eff/16 + plen/16 + 1
+ *
+ * where n_eff is the effective subject (from the init offset for
+ * find/match, mirroring lstrlib's posrelatI; the whole subject for
+ * gsub/gmatch). The term comes from a segment analysis of the parsed
+ * items: for every byte c the run of consecutive quantified items that
+ * can all consume c is tracked; when such a run's last quantified item
+ * is followed by a mandatory item (the "failing suffix"), the worst
+ * case is the number of ways to partition the longest subject run of
+ * the run's common bytes among its E backtracking choices —
+ * binomial(R+E, E) summed over every subject run R of the segment's
+ * common bytes (many medium runs backtrack as surely as one long run),
+ * with sequential dangerous segments multiplying each other's terms
+ * (E = the quantified-item count, +1 when every start position is
+ * tried — unanchored find/match/gsub, and always for gmatch — and +1
+ * again when a backreference multiplies the attempts).
+ * Calibrated against native Lua: anchored a*a*c over an 'a' run of 4000
+ * makes ~binomial(4002,2) = 8M attempts (~45 ms native), so the default
+ * 5M budget rejects R > ~3162 before delegating; the reviewer's
+ * 12-star probe (R=48) is astronomically over. Runs without a failing
+ * suffix are linear (R/16); patterns without quantified items are
+ * charged the literal-scan shape instead (F * min(plen,64)/16, F =
+ * subject bytes matching the first item — the same shape as plain
+ * find); %b items get their own term because an unanchored %b() over
+ * '((((…' is O(n^2). Segment runs are tracked per byte (not just the
+ * single best) so a dangerous run on ANY byte is caught, and candidates
+ * with identical charset intersections share one subject scan.
+ *
+ * The estimate is a conservative upper bound: some legitimate calls
+ * whose actual match would be fast are rejected (an unanchored
+ * quantifier pattern over a long homogeneous run with a failing
+ * suffix). Plain find (plain=true), anchored patterns and short runs
+ * are the cheap paths. Analysis only runs while a limit is armed
+ * (limit 0 keeps unlimited mode unlimited); while armed, patterns
+ * longer than _LUAQ_PATTERN_MAX bytes are rejected outright instead of
+ * analyzed (documented cap: parsing and the segment scan are O(plen)
+ * each and a runaway pattern must not buy unbounded wrapper CPU — the
+ * entry deadline checkpoint bounds the rest).
+ */
+
+/* Longest pattern analyzed before delegating (see the block comment). */
+#define _LUAQ_PATTERN_MAX 16384u
+
+/* Saturation marker for estimates: far above any limit this fork can
+ * arm, small enough that additions cannot overflow uint64_t. Charges
+ * are additionally capped at ~2x the limit in _luaQuotaPrecharge. */
+#define _LUAQ_TERM_SAT (UINT64_MAX / 4)
+
+/* Distinct segment-intersection candidates evaluated (more distinct
+ * shapes than this means a contrived pattern: the saturated term —
+ * conservative, and it bounds the estimator's subject scans). */
+#define _LUAQ_CAND_MAX 8
+
+/* Conversion specifiers of Lua's string.format (lstrlib's switch); a
+ * parsed width/precision only counts toward the charge when the spec
+ * ends in one of these. */
+static const char _luaQFormatConvs[] = "cdiouxXeEfFgGaAqs";
+
+enum {
+	_LUAQ_IT_CHAR = 0,   /* single-char matcher (literal, '.', %class, [set]) with optional quantifier */
+	_LUAQ_IT_BALANCED,   /* %bxy: mandatory, blocks every run */
+	_LUAQ_IT_FRONTIER,   /* %f[set]: transparent */
+	_LUAQ_IT_BACKREF,    /* %1-%9: mandatory, blocks every run */
+	_LUAQ_IT_CAP_OPEN,   /* '(' / '()': transparent */
+	_LUAQ_IT_CAP_CLOSE,  /* ')': transparent */
+	_LUAQ_IT_ANCHOR_END  /* '$' as the last byte: mandatory */
+};
+
+struct _luaQItem {
+	uint8_t kind;    /* _LUAQ_IT_* */
+	uint8_t quant;   /* 0 (mandatory), '*', '+', '-', '?' */
+	uint8_t bits[32]; /* 256-bit charset (kind CHAR: the bytes it consumes) */
+};
+
+/* Set the charset bits of the %x class letter `cls` (lstrlib
+ * match_class semantics: a c d g l p s u w x z plus the uppercase
+ * complements). Returns false when `cls` is not a class letter — the
+ * escape is then a literal byte, like lstrlib's default `cl == c`. */
+static bool _luaQAddClassBits(uint8_t* bits, int cls) {
+	int lower = tolower(cls);
+	int c;
+	switch (lower) {
+	case 'a': case 'c': case 'd': case 'g': case 'l': case 'p':
+	case 's': case 'u': case 'w': case 'x': case 'z':
+		break;
+	default:
+		return false;
+	}
+	bool upper = isupper(cls) != 0;
+	for (c = 0; c < 256; ++c) {
+		bool m;
+		switch (lower) {
+		case 'a': m = isalpha(c) != 0; break;
+		case 'c': m = iscntrl(c) != 0; break;
+		case 'd': m = isdigit(c) != 0; break;
+		case 'g': m = isgraph(c) != 0; break;
+		case 'l': m = islower(c) != 0; break;
+		case 'p': m = ispunct(c) != 0; break;
+		case 's': m = isspace(c) != 0; break;
+		case 'u': m = isupper(c) != 0; break;
+		case 'w': m = isalnum(c) != 0; break;
+		case 'x': m = isxdigit(c) != 0; break;
+		default: m = (c == 0); break; /* 'z' (deprecated): the NUL byte */
+		}
+		if (m != upper) {
+			bits[c >> 3] |= (uint8_t) (1u << (c & 7));
+		}
+	}
+	return true;
+}
+
+/* Parse the [...] set starting at p[*pos] (the '[' is at *pos) into
+ * `bits` and advance *pos past the ']'. Mirrors lstrlib's
+ * classend/matchbracketclass: optional '^' complement; ']' as the
+ * first body byte is a literal; a range is two raw literal bytes
+ * around '-' (never after a %class, never chained, never with ']' as
+ * its end — exactly lstrlib's (*(p+1)=='-') && (p+2 < ec) check); %classes
+ * and %escapes inside. Returns false on a malformed (unterminated)
+ * set — callers stop parsing but keep the items gathered so far, so
+ * the delegation still produces the original's own error. */
+static bool _luaQParseSet(const char* p, size_t plen, size_t* pos, uint8_t* bits) {
+	size_t j = *pos + 1; /* first body byte */
+	size_t scan = j;
+	size_t setEnd;
+	bool negate = false;
+	unsigned c;
+	memset(bits, 0, 32);
+	if (j < plen && p[j] == '^') {
+		negate = true;
+		++j;
+		++scan;
+	}
+	/* Find the closing ']' first (classend): at least one element is
+	 * consumed before ']' can close, and %x pairs are stepped over. */
+	do {
+		if (scan >= plen) {
+			return false;
+		}
+		if (p[scan] == '%' && scan + 1 < plen) {
+			scan += 2;
+		} else {
+			++scan;
+		}
+	} while (scan < plen && p[scan] != ']');
+	if (scan >= plen) {
+		return false;
+	}
+	setEnd = scan;
+	/* Elements (matchbracketclass). A '%' inside the body always has
+	 * its escape byte inside too (the scan above stepped over pairs),
+	 * and a range end is a raw byte (never unescaped), like lstrlib. */
+	while (j < setEnd) {
+		if (p[j] == '%') {
+			unsigned char e = (unsigned char) p[j + 1];
+			if (!_luaQAddClassBits(bits, e)) {
+				bits[e >> 3] |= (uint8_t) (1u << (e & 7));
+			}
+			j += 2;
+		} else if (j + 1 < setEnd && p[j + 1] == '-' && j + 2 < setEnd) {
+			unsigned lo = (unsigned char) p[j];
+			unsigned hi = (unsigned char) p[j + 2];
+			for (c = lo; c <= hi; ++c) {
+				bits[c >> 3] |= (uint8_t) (1u << (c & 7));
+			}
+			j += 3;
+		} else {
+			unsigned char e = (unsigned char) p[j];
+			bits[e >> 3] |= (uint8_t) (1u << (e & 7));
+			++j;
+		}
+	}
+	if (negate) {
+		for (c = 0; c < 32; ++c) {
+			bits[c] = (uint8_t) ~bits[c];
+		}
+	}
+	*pos = setEnd + 1;
+	return true;
+}
+
+/* Parse the pattern into `items` (capacity plen; every item consumes at
+ * least one pattern byte). Tolerant of malformed patterns: parsing
+ * stops at the first malformed construct and the items so far are kept
+ * (see _luaQParseSet) — the caller delegates and the original raises
+ * its own malformed-pattern error. `anchor` consumes a leading '^'
+ * (find/match/gsub strip it like lstrlib; gmatch passes false so '^'
+ * parses as the literal item it is there). `balanceBits` accumulates
+ * every %b open/close byte. Returns the item count. */
+static size_t _luaQParsePattern(const char* p, size_t plen, bool anchor, struct _luaQItem* items, bool* hasBackref, uint8_t* balanceBits) {
+	size_t i = 0;
+	size_t n = 0;
+	memset(balanceBits, 0, 32);
+	*hasBackref = false;
+	if (anchor && plen > 0 && p[0] == '^') {
+		i = 1;
+	}
+	while (i < plen) {
+		struct _luaQItem item;
+		bool isChar = false; /* a single-char matcher: may carry a quantifier */
+		unsigned char c = (unsigned char) p[i];
+		memset(&item, 0, sizeof(item));
+		if (c == '(') {
+			item.kind = _LUAQ_IT_CAP_OPEN;
+			i += (i + 1 < plen && p[i + 1] == ')') ? 2 : 1; /* '()' position capture */
+		} else if (c == ')') {
+			item.kind = _LUAQ_IT_CAP_CLOSE;
+			++i;
+		} else if (c == '$' && i + 1 == plen) {
+			item.kind = _LUAQ_IT_ANCHOR_END; /* only the last byte anchors (lstrlib) */
+			++i;
+		} else if (c == '%') {
+			if (i + 1 >= plen) {
+				break; /* malformed: ends with '%' */
+			}
+			unsigned char esc = (unsigned char) p[i + 1];
+			if (esc == 'b') {
+				if (i + 3 >= plen) {
+					break; /* malformed: %b without two bytes */
+				}
+				item.kind = _LUAQ_IT_BALANCED;
+				balanceBits[(unsigned char) p[i + 2] >> 3] |= (uint8_t) (1u << ((unsigned char) p[i + 2] & 7));
+				balanceBits[(unsigned char) p[i + 3] >> 3] |= (uint8_t) (1u << ((unsigned char) p[i + 3] & 7));
+				i += 4;
+			} else if (esc == 'f') {
+				if (i + 2 >= plen || p[i + 2] != '[') {
+					break; /* malformed: %f without a set */
+				}
+				size_t pos = i + 2;
+				if (!_luaQParseSet(p, plen, &pos, item.bits)) {
+					break;
+				}
+				item.kind = _LUAQ_IT_FRONTIER;
+				i = pos;
+			} else if (esc >= '1' && esc <= '9') {
+				item.kind = _LUAQ_IT_BACKREF;
+				*hasBackref = true;
+				i += 2;
+			} else {
+				/* %class or %escaped literal: a single-char matcher */
+				item.kind = _LUAQ_IT_CHAR;
+				if (!_luaQAddClassBits(item.bits, esc)) {
+					item.bits[esc >> 3] |= (uint8_t) (1u << (esc & 7));
+				}
+				i += 2;
+				isChar = true;
+			}
+		} else if (c == '[') {
+			size_t pos = i;
+			if (!_luaQParseSet(p, plen, &pos, item.bits)) {
+				break;
+			}
+			item.kind = _LUAQ_IT_CHAR;
+			i = pos;
+			isChar = true;
+		} else {
+			/* literal byte, '.', or a quantifier byte with nothing to
+			 * quantify — itself a literal, which a following quantifier
+			 * may then quantify (lstrlib's default case) */
+			item.kind = _LUAQ_IT_CHAR;
+			if (c == '.') {
+				memset(item.bits, 0xFF, 32);
+			} else {
+				item.bits[c >> 3] |= (uint8_t) (1u << (c & 7));
+			}
+			++i;
+			isChar = true;
+		}
+		if (isChar && i < plen) {
+			unsigned char q = (unsigned char) p[i];
+			if (q == '*' || q == '+' || q == '-' || q == '?') {
+				item.quant = q;
+				++i;
+			}
+		}
+		items[n++] = item;
+	}
+	return n;
+}
+
+/* C(n, k) saturated at _LUAQ_TERM_SAT. The loop keeps res an exact
+ * binomial (C(n,k+1) = C(n,k)*(n-k)/(k+1) divides exactly), so bailing
+ * early is sound: after the min-transform k <= n/2 the values only
+ * grow, and a product that would overflow uint64_t is astronomically
+ * above any limit this fork can arm anyway. */
+static uint64_t _luaQBinomial(uint64_t n, uint64_t k) {
+	uint64_t res = 1;
+	uint64_t i;
+	if (k > n) {
+		return 0;
+	}
+	if (k > n - k) {
+		k = n - k;
+	}
+	if (k > 64) {
+		/* n and k both above 64: C(n, k) >= C(130, 65), far past saturation */
+		return _LUAQ_TERM_SAT;
+	}
+	for (i = 0; i < k; ++i) {
+		if (res > UINT64_MAX / (n - i)) {
+			return _LUAQ_TERM_SAT; /* res*(n-i) would overflow uint64_t */
+		}
+		res = res * (n - i) / (i + 1);
+		if (res > _LUAQ_TERM_SAT) {
+			return _LUAQ_TERM_SAT;
+		}
+	}
+	return res;
+}
+
+/* Longest run of subject bytes set in `bits`, stopping the whole scan
+ * as soon as a run exceeds `limit` (the caller already knows such a run
+ * puts the estimate past the budget). *over reports that early exit. */
+static size_t _luaQLongestRun(const uint8_t* bits, const char* subject, size_t len, size_t limit, bool* over) {
+	size_t best = 0;
+	size_t run = 0;
+	size_t i;
+	*over = false;
+	for (i = 0; i < len; ++i) {
+		unsigned char c = (unsigned char) subject[i];
+		if (bits[c >> 3] & (1u << (c & 7))) {
+			++run;
+			if (run > limit) {
+				*over = true;
+				return run;
+			}
+			if (run > best) {
+				best = run;
+			}
+		} else {
+			run = 0;
+		}
+	}
+	return best;
+}
+
+/* Saturating multiply for combining segment terms (sequential dangerous
+ * segments multiply each other's attempts, they do not add). */
+static uint64_t _luaQMulSat(uint64_t a, uint64_t b) {
+	if (a && b > _LUAQ_TERM_SAT / a) {
+		return _LUAQ_TERM_SAT;
+	}
+	return a * b;
+}
+
+/* Sum of binomial(run+E, E) over every maximal subject run of bytes set
+ * in `bits` (coordinator fix: the longest run alone underestimates a
+ * subject made of many medium runs — every start inside every run
+ * backtracks, e.g. '%d+x' over repeated digit runs). Stops once the sum
+ * exceeds `remaining`; *maxRun reports the longest run seen (the gmatch
+ * per-iteration term is priced from it). */
+static uint64_t _luaQRunTermSum(const uint8_t* bits, const char* subject, size_t len, uint64_t e, uint64_t remaining, size_t* maxRun, bool* over) {
+	uint64_t acc = 0;
+	size_t run = 0;
+	size_t i;
+	*maxRun = 0;
+	*over = false;
+	for (i = 0; i <= len; ++i) {
+		bool in = i < len && (bits[(unsigned char) subject[i] >> 3] & (1u << ((unsigned char) subject[i] & 7))) != 0;
+		if (in) {
+			++run;
+			continue;
+		}
+		if (run) {
+			uint64_t t;
+			if (run > *maxRun) {
+				*maxRun = run;
+			}
+			t = _luaQBinomial(run + e, e);
+			if (t > remaining || acc > remaining - t) {
+				*over = true;
+				return _LUAQ_TERM_SAT;
+			}
+			acc += t;
+			run = 0;
+		}
+	}
+	return acc;
+}
+
+/* Count of subject bytes set in `bits`, stopping once past `limit`. */
+static uint64_t _luaQCountInSet(const uint8_t* bits, const char* subject, size_t len, uint64_t limit, bool* over) {
+	uint64_t count = 0;
+	size_t i;
+	*over = false;
+	for (i = 0; i < len; ++i) {
+		unsigned char c = (unsigned char) subject[i];
+		if (bits[c >> 3] & (1u << (c & 7))) {
+			++count;
+			if (count > limit) {
+				*over = true;
+				return count;
+			}
+		}
+	}
+	return count;
+}
+
+/* Full estimate for one pattern call: parse, segment analysis, subject
+ * scans. `nEff` is the effective subject length; `startsFactor` is
+ * true when every start position can be tried (unanchored
+ * find/match/gsub, and always for gmatch); `anchor` strips a leading
+ * '^' first (never for gmatch, where it is a literal item).
+ *
+ * Outputs (uncapped, saturated at _LUAQ_TERM_SAT):
+ *  - *term: the backtracking term for this call (find/match/gsub, and
+ *    the first gmatch iteration);
+ *  - *iterTerm (optional; gmatch): the per-iteration term without the
+ *    starts/backreference factors — binomial(R+count, count) for the
+ *    failing-suffix candidates, R/16 otherwise, and Rb/16 for %b.
+ * Returns false only when the item array cannot be allocated: the
+ * caller delegates uncharged (fail-open — the deadline still bounds
+ * the delegated call and any loop driving it is hook-counted). */
+static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char* p, size_t plen, bool anchor, bool startsFactor, uint64_t remaining, uint64_t* term, uint64_t* iterTerm) {
+	struct _luaQItem* items = NULL;
+	size_t n = 0;
+	bool hasBackref = false;
+	uint8_t balanceBits[32];
+	size_t plenEff = plen;
+	const char* pEff = p;
+	uint64_t firstTerm = 0;
+	uint64_t itTerm = 0;
+	uint16_t qmax = 0;
+	/* Per-byte segment state: the current run (count), its intersection
+	 * (inter) and the run's best snapshot (peak/peakInter/peakLastQuant).
+	 * ~32 KiB on the C stack; the wasm stack is 1 MiB. */
+	uint16_t count[256];
+	uint16_t peak[256];
+	int peakLastQuant[256];
+	uint8_t inter[256][32];
+	uint8_t peakInter[256][32];
+	bool hasMandAfter[_LUAQ_PATTERN_MAX + 1];
+	int c;
+	int i;
+
+	if (anchor && plenEff > 0 && pEff[0] == '^') {
+		++pEff;
+		--plenEff;
+	}
+	if (plenEff > _LUAQ_PATTERN_MAX) {
+		/* Callers reject this shape before analyzing; defensive here */
+		*term = _LUAQ_TERM_SAT;
+		if (iterTerm) {
+			*iterTerm = _LUAQ_TERM_SAT;
+		}
+		return true;
+	}
+	if (plenEff) {
+		items = malloc(plenEff * sizeof(*items));
+		if (!items) {
+			return false;
+		}
+		n = _luaQParsePattern(pEff, plenEff, false, items, &hasBackref, balanceBits);
+	} else {
+		memset(balanceBits, 0, 32);
+	}
+
+	for (c = 0; c < 256; ++c) {
+		count[c] = 0;
+		peak[c] = 0;
+		peakLastQuant[c] = -1;
+	}
+	/* Segment scan. For each byte c, count[c] tracks the quantified
+	 * items since the last reset that can all consume c; inter[c] is
+	 * the AND of their charsets (only items that can consume c join —
+	 * an 'a*b*a*' pattern must not intersect 'a*' with 'b*'). Resets:
+	 * a mandatory item (or '+', which must consume a non-c byte)
+	 * splits the runs of every byte it cannot consume; %b, backrefs
+	 * and the '$' anchor block everything; captures and %f are
+	 * transparent. */
+	for (i = 0; i < (int) n; ++i) {
+		const struct _luaQItem* it = &items[i];
+		switch (it->kind) {
+		case _LUAQ_IT_CHAR: {
+			bool canEmpty = it->quant == '*' || it->quant == '-' || it->quant == '?';
+			if (canEmpty || it->quant == '+') {
+				for (c = 0; c < 256; ++c) {
+					if (it->bits[c >> 3] & (1u << (c & 7))) {
+						++count[c];
+						if (count[c] == 1) {
+							memcpy(inter[c], it->bits, 32);
+						} else {
+							int w;
+							for (w = 0; w < 32; ++w) {
+								inter[c][w] &= it->bits[w];
+							}
+						}
+						if (count[c] > peak[c]) {
+							peak[c] = count[c];
+							peakLastQuant[c] = i;
+							memcpy(peakInter[c], inter[c], 32);
+						}
+					} else if (it->quant == '+') {
+						/* '+' must consume a non-c byte: splits c-runs */
+						count[c] = 0;
+					}
+					/* canEmpty items leave non-member runs intact
+					 * (they can match empty) */
+				}
+			} else {
+				/* mandatory single-char: leaves its bytes' runs, splits
+				 * the others */
+				for (c = 0; c < 256; ++c) {
+					if (!(it->bits[c >> 3] & (1u << (c & 7)))) {
+						count[c] = 0;
+					}
+				}
+			}
+			break;
+		}
+		case _LUAQ_IT_BALANCED:
+		case _LUAQ_IT_BACKREF:
+		case _LUAQ_IT_ANCHOR_END:
+			/* mandatory blockers: split every run */
+			memset(count, 0, sizeof(count));
+			break;
+		default:
+			/* captures and %f are transparent */
+			break;
+		}
+	}
+	for (c = 0; c < 256; ++c) {
+		if (peak[c] > qmax) {
+			qmax = peak[c];
+		}
+	}
+	/* hasMandAfter[j]: a mandatory item exists at an index > j (the
+	 * failing-suffix test for the candidate ending at j). */
+	{
+		bool acc = false;
+		for (i = (int) n - 1; i >= 0; --i) {
+			const struct _luaQItem* it = &items[i];
+			hasMandAfter[i] = acc;
+			acc = acc
+				|| (it->kind == _LUAQ_IT_CHAR && (it->quant == 0 || it->quant == '+'))
+				|| it->kind == _LUAQ_IT_BALANCED
+				|| it->kind == _LUAQ_IT_BACKREF
+				|| it->kind == _LUAQ_IT_ANCHOR_END;
+		}
+	}
+
+	/* Candidates: bytes with a nonzero peak, deduplicated by their
+	 * segment intersection (identical bitmaps share one subject scan),
+	 * at most _LUAQ_CAND_MAX distinct shapes (a contrived pattern with
+	 * more gets the saturated term — conservative). */
+	{
+		struct {
+			uint16_t cnt;
+			int lastQuant;
+			uint8_t bits[32];
+		} cands[_LUAQ_CAND_MAX];
+		size_t ncands = 0;
+		bool overflow = false;
+		size_t k;
+		for (c = 0; c < 256; ++c) {
+			size_t pos;
+			bool dup = false;
+			if (!peak[c]) {
+				continue;
+			}
+			for (pos = 0; pos < ncands; ++pos) {
+				if (memcmp(cands[pos].bits, peakInter[c], 32) == 0) {
+					/* Same intersection from another byte: keep the
+					 * strongest shape (coordinator fix — keeping the
+					 * first byte's count underestimates when a later
+					 * byte's segment is longer, e.g. '[ab]*b[ab]*[ab]*c'
+					 * peaks at 2 for 'a' but 3 for 'b'). */
+					bool newSuffix = peakLastQuant[c] >= 0 && peakLastQuant[c] < (int) n && hasMandAfter[peakLastQuant[c]];
+					bool oldSuffix = cands[pos].lastQuant >= 0 && cands[pos].lastQuant < (int) n && hasMandAfter[cands[pos].lastQuant];
+					if (peak[c] > cands[pos].cnt || (peak[c] == cands[pos].cnt && newSuffix && !oldSuffix)) {
+						cands[pos].cnt = peak[c];
+						cands[pos].lastQuant = peakLastQuant[c];
+					}
+					dup = true;
+					break;
+				}
+			}
+			if (dup) {
+				continue;
+			}
+			if (ncands < _LUAQ_CAND_MAX) {
+				/* keep the list ordered by count (descending) so the
+				 * highest-exponent shapes are always evaluated */
+				pos = ncands;
+				while (pos > 0 && cands[pos - 1].cnt < peak[c]) {
+					cands[pos] = cands[pos - 1];
+					--pos;
+				}
+				cands[pos].cnt = peak[c];
+				cands[pos].lastQuant = peakLastQuant[c];
+				memcpy(cands[pos].bits, peakInter[c], 32);
+				++ncands;
+			} else {
+				overflow = true;
+			}
+		}
+		if (overflow) {
+			firstTerm = _LUAQ_TERM_SAT;
+			itTerm = _LUAQ_TERM_SAT;
+		} else {
+			/* Sequential dangerous segments multiply each other's
+			 * attempts ('a*a*cb*b*d' over a^n c b^n partitions both
+			 * runs), so suffix-candidate terms combine as a product,
+			 * not a max (coordinator fix). Linear candidates only
+			 * matter when no suffix candidate exists. */
+			uint64_t prodTerm = 1;
+			uint64_t prodIter = 1;
+			uint64_t linTerm = 0;
+			uint64_t linIter = 0;
+			bool hasSuffix = false;
+			for (k = 0; k < ncands; ++k) {
+				bool suffix = cands[k].lastQuant >= 0 && cands[k].lastQuant < (int) n && hasMandAfter[cands[k].lastQuant];
+				if (suffix) {
+					hasSuffix = true;
+					/* catastrophic shape: partitions of every run among
+					 * the E backtracking choices, summed over runs */
+					uint64_t e = cands[k].cnt + (startsFactor ? 1 : 0) + (hasBackref ? 1 : 0);
+					bool over;
+					size_t maxRun = 0;
+					uint64_t t = _luaQRunTermSum(cands[k].bits, subject, nEff, e, remaining, &maxRun, &over);
+					prodTerm = over ? _LUAQ_TERM_SAT : _luaQMulSat(prodTerm, t ? t : 1);
+					/* gmatch per-iteration: one start's backtracking
+					 * (no starts/backref factor) */
+					t = over ? _LUAQ_TERM_SAT : _luaQBinomial(maxRun + cands[k].cnt, cands[k].cnt);
+					prodIter = _luaQMulSat(prodIter, t ? t : 1);
+				} else {
+					/* linear: one pass over the run (R/16). The limit is
+					 * clamped to the subject length (a run cannot be
+					 * longer, and size_t is 32-bit on wasm). */
+					uint64_t linLimit = remaining > _LUAQ_TERM_SAT / 16 - 16 ? (uint64_t) nEff : remaining * 16 + 16;
+					if (linLimit > (uint64_t) nEff) {
+						linLimit = nEff;
+					}
+					bool over;
+					size_t run = _luaQLongestRun(cands[k].bits, subject, nEff, (size_t) linLimit, &over);
+					uint64_t t = over ? _LUAQ_TERM_SAT : (uint64_t) run / 16;
+					if (t > linTerm) {
+						linTerm = t;
+					}
+					if (t > linIter) {
+						linIter = t;
+					}
+				}
+			}
+			firstTerm = hasSuffix ? prodTerm : linTerm;
+			itTerm = hasSuffix ? prodIter : linIter;
+		}
+	}
+
+	/* %b balanced items: an unanchored %b() over '((((…' is O(n^2) —
+	 * every start rescans to the end of the subject. */
+	{
+		int w;
+		bool has = false;
+		for (w = 0; w < 32; ++w) {
+			if (balanceBits[w]) {
+				has = true;
+				break;
+			}
+		}
+		if (has) {
+			uint64_t eb = 1 + (startsFactor ? 1 : 0);
+			bool over;
+			size_t rb = 0;
+			uint64_t t = _luaQRunTermSum(balanceBits, subject, nEff, eb, remaining, &rb, &over);
+			if (over) {
+				firstTerm = _LUAQ_TERM_SAT;
+			} else if (firstTerm > 1) {
+				/* a balance scan sequential with a dangerous segment
+				 * multiplies its attempts, like another segment */
+				firstTerm = _luaQMulSat(firstTerm, t ? t : 1);
+			} else if (t > firstTerm) {
+				firstTerm = t;
+			}
+			/* per-iteration: one start's balance scan is linear in the
+			 * run it walks */
+			t = over ? _LUAQ_TERM_SAT : (uint64_t) rb / 16;
+			if (t > itTerm) {
+				itTerm = t;
+			}
+		}
+	}
+
+	/* Patterns without quantified items: the literal-scan shape for
+	 * every start position (F * min(plen,64)/16, F = subject bytes
+	 * matching the first item — the same shape as plain find), or one
+	 * plen-sized attempt when anchored. */
+	if (qmax == 0) {
+		if (startsFactor) {
+			size_t fi = 0;
+			while (fi < n && (items[fi].kind == _LUAQ_IT_CAP_OPEN || items[fi].kind == _LUAQ_IT_CAP_CLOSE || items[fi].kind == _LUAQ_IT_FRONTIER)) {
+				++fi;
+			}
+			if (fi < n && items[fi].kind == _LUAQ_IT_CHAR) {
+				uint64_t minW = plenEff < 64 ? plenEff : 64;
+				uint64_t fcap = remaining > _LUAQ_TERM_SAT / 16 ? _LUAQ_TERM_SAT : remaining * 16 / minW + 1;
+				bool over;
+				uint64_t f = _luaQCountInSet(items[fi].bits, subject, nEff, fcap, &over);
+				uint64_t t = over ? _LUAQ_TERM_SAT : f * minW / 16;
+				if (t > firstTerm) {
+					firstTerm = t;
+				}
+			}
+		} else {
+			uint64_t t = plenEff / 16;
+			if (t > firstTerm) {
+				firstTerm = t;
+			}
+		}
+	}
+
+	free(items);
+	*term = firstTerm;
+	if (iterTerm) {
+		*iterTerm = itTerm;
+	}
+	return true;
+}
+
 #define _LUAQ_ORIG_PCALL "mQuotaOrigPcall"
 #define _LUAQ_ORIG_XPCALL "mQuotaOrigXpcall"
 #define _LUAQ_ORIG_CO_CREATE "mQuotaOrigCoCreate"
@@ -700,6 +1432,30 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
 #define _LUAQ_ORIG_COLLECTGARBAGE "mQuotaOrigCollectgarbage"
 #define _LUAQ_ORIG_STRING_REP "mQuotaOrigStringRep"
 #define _LUAQ_ORIG_TABLE_CONCAT "mQuotaOrigTableConcat"
+#define _LUAQ_ORIG_STRING_FIND "mQuotaOrigStringFind"
+#define _LUAQ_ORIG_STRING_MATCH "mQuotaOrigStringMatch"
+#define _LUAQ_ORIG_STRING_GMATCH "mQuotaOrigStringGmatch"
+#define _LUAQ_ORIG_STRING_GSUB "mQuotaOrigStringGsub"
+#define _LUAQ_ORIG_STRING_FORMAT "mQuotaOrigStringFormat"
+#define _LUAQ_ORIG_STRING_BYTE "mQuotaOrigStringByte"
+#define _LUAQ_ORIG_STRING_PACK "mQuotaOrigStringPack"
+#define _LUAQ_ORIG_STRING_UNPACK "mQuotaOrigStringUnpack"
+#define _LUAQ_ORIG_STRING_PACKSIZE "mQuotaOrigStringPacksize"
+#define _LUAQ_ORIG_TABLE_SORT "mQuotaOrigTableSort"
+#define _LUAQ_ORIG_TABLE_MOVE "mQuotaOrigTableMove"
+#define _LUAQ_ORIG_TABLE_INSERT "mQuotaOrigTableInsert"
+#define _LUAQ_ORIG_TABLE_REMOVE "mQuotaOrigTableRemove"
+#define _LUAQ_ORIG_TABLE_UNPACK "mQuotaOrigTableUnpack"
+#define _LUAQ_ORIG_UTF8_LEN "mQuotaOrigUtf8Len"
+#define _LUAQ_ORIG_UTF8_CODEPOINT "mQuotaOrigUtf8Codepoint"
+#define _LUAQ_ORIG_UTF8_OFFSET "mQuotaOrigUtf8Offset"
+#define _LUAQ_ORIG_TONUMBER "mQuotaOrigTonumber"
+#define _LUAQ_ORIG_RAWEQUAL "mQuotaOrigRawequal"
+
+/* Counts of the table-field wrappers installed by
+ * _luaQuotaInstallWrappers (the string/table families). */
+#define _LUAQ_STRING_WRAPPERS 10
+#define _LUAQ_TABLE_WRAPPERS 6
 
 /* All wrappers delegate to the stashed originals from the registry, so
  * pass-through behavior (arguments, returns, error messages) is identical
@@ -710,10 +1466,14 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * so scripts cannot dig them out.
  *
  * The pcall/coroutine wrappers below plus the heavy-C wrappers
- * (_luaQuotaCollectgarbage, _luaQuotaStringRep, _luaQuotaTableConcat) charge
- * C work to the instruction budget and check the wall-clock deadline, so a
- * Lua loop driving heavy C library calls cannot outlive the quota (the count
- * hook only sees VM instructions). */
+ * (_luaQuotaCollectgarbage, _luaQuotaStringRep, _luaQuotaTableConcat
+ * and the string/table/utf8/baseline family installed by
+ * _luaQuotaInstallWrappers) charge C work to the instruction budget and
+ * check the wall-clock deadline, so a Lua loop driving heavy C library
+ * calls cannot outlive the quota (the count hook only sees VM
+ * instructions). Replacing fields of the string table also covers
+ * method syntax ("x"):find(...) because the string metatable's __index
+ * IS that same table. */
 
 static int _luaQuotaPcall(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
@@ -870,12 +1630,215 @@ static int _luaQuotaCoWrap(lua_State* lua) {
 
 /* ---- Heavy-C wrappers (work charge + deadline) ----
  *
- * The count hook only fires between VM instructions, so repeated calls into
- * heavy C library functions would never trip it. These three wrappers charge
- * the C work of the wrapped function to the instruction budget before it
- * happens and check the wall-clock deadline before and after, delegating to
- * the stashed originals for everything else (including their exact error
- * messages for invalid arguments). */
+ * The count hook only fires between VM instructions, so repeated calls
+ * into heavy C library functions would never trip it. These wrappers
+ * charge the C work of the wrapped function to the instruction budget
+ * BEFORE it happens (an estimate capped at ~2x the limit; exhaustion
+ * raises the pinned work-budget error without delegating) and check
+ * the wall-clock deadline before and after delegating, delegating to
+ * the stashed originals for everything else — including their exact
+ * error messages for invalid arguments and malformed patterns.
+ *
+ * Wrapped family (see LUA_BRIDGE.md for every charge formula):
+ *  - collectgarbage ('collect'/'step'): live-heap-bytes/16 up front;
+ *  - string.rep: estimated result size/16 (the allocator charges the
+ *    actual allocation again — deliberate double accounting);
+ *  - string.find/match/gmatch/gsub: the pattern charge model (base
+ *    #s/16 + #p/16 + 1 plus the segment/binomial backtracking term of
+ *    the pattern estimator above; plain find charges the literal-scan
+ *    shape instead; gmatch charges base at creation and wraps the
+ *    returned iterator so every step is charged; patterns over
+ *    _LUAQ_PATTERN_MAX bytes are rejected while a limit is armed);
+ *  - string.format: (format + string args)/16 + max parsed
+ *    width/precision /16;
+ *  - string.byte: range/4; string.pack/unpack/packsize: format and
+ *    string-argument bytes/16;
+ *  - table.sort: n*ceil(log2(n+1)) comparisons plus the memcmp prefix
+ *    term from sampled element lengths; table.move/insert/remove/
+ *    unpack/concat: shifted/range/element counts;
+ *  - utf8.len/codepoint/offset: subject/16; tonumber (string):
+ *    len/16; rawequal (two strings): min(len)/16.
+ *
+ * Wrappers installed for fields that do not hold a function (a host
+ * may have removed a library; table.move/unpack and utf8 do not exist
+ * before Lua 5.3) are skipped, so absent functions keep raising
+ * "attempt to call a nil value" exactly like stock. */
+
+/* Delegate the current call to the original stashed in the registry
+ * under `origKey`: arguments and returns pass through, and the
+ * original's own errors (invalid arguments, malformed patterns)
+ * surface unchanged. Returns the C function's result count. */
+static int _luaQuotaCallOrig(lua_State* lua, const char* origKey) {
+	lua_getfield(lua, LUA_REGISTRYINDEX, origKey);
+	lua_insert(lua, 1);
+	lua_call(lua, lua_gettop(lua) - 1, LUA_MULTRET);
+	return lua_gettop(lua);
+}
+
+/* Wall-clock checkpoint shared by every heavy-C wrapper: trips the
+ * sticky flag and raises the pinned time-budget error when an armed
+ * deadline has passed. Returns 0 to continue; otherwise the caller
+ * returns the value unchanged. */
+static int _luaQuotaTimeTrip(lua_State* lua, struct mScriptEngineContextLua* luaContext) {
+	if (luaContext->instructionLimit && _luaQuotaDeadlineTripped(luaContext)) {
+		luaContext->quotaExceeded = true;
+		return _luaQuotaRaise(lua, "mQMsgTime");
+	}
+	return 0;
+}
+
+/* Charge a heavy-C estimate before delegating. Host setup (invokeDepth
+ * 0) is never charged; with limit 0 the counters advance but nothing
+ * is ever rejected (unlimited stays unlimited). Estimates are capped
+ * at ~2x the limit so instructionLast stays readable when an estimate
+ * is astronomical. Returns 0 to continue; otherwise the caller returns
+ * the value (the pinned work-budget error has been raised). */
+static int _luaQuotaPrecharge(lua_State* lua, struct mScriptEngineContextLua* luaContext, uint64_t charge) {
+	if (luaContext->invokeDepth == 0) {
+		return 0;
+	}
+	if (!luaContext->instructionLimit) {
+		_luaQuotaCharge(luaContext, charge); /* unlimited: count only */
+		return 0;
+	}
+	uint64_t cap = luaContext->instructionLimit > UINT64_MAX / 2 ? UINT64_MAX : luaContext->instructionLimit * 2;
+	if (charge > cap) {
+		charge = cap;
+	}
+	if (!_luaQuotaCharge(luaContext, charge)) {
+		luaContext->quotaExceeded = true;
+		return _luaQuotaRaise(lua, "mQMsgWork");
+	}
+	return 0;
+}
+
+/* Remaining budget for the estimator's subject scans (they stop early
+ * once the estimate already exceeds it): the tighter of the
+ * per-invocation and the open batch-aggregate remainders. Only
+ * meaningful while a limit is armed. */
+static uint64_t _luaQuotaRemaining(struct mScriptEngineContextLua* luaContext) {
+	uint64_t limit = luaContext->instructionLimit;
+	uint64_t rem;
+	uint64_t arem;
+	if (!limit) {
+		return _LUAQ_TERM_SAT;
+	}
+	rem = luaContext->instructionCount >= limit ? 0 : limit - luaContext->instructionCount;
+	if (luaContext->batchDepth > 0) {
+		arem = luaContext->aggregateInstructionCount >= limit ? 0 : limit - luaContext->aggregateInstructionCount;
+		if (arem < rem) {
+			rem = arem;
+		}
+	}
+	return rem;
+}
+
+/* lstrlib's posrelatI: a relative position (negative counts from the
+ * end) clipped to [1, inf). */
+static size_t _luaQPosrelatI(lua_Integer pos, size_t len) {
+	if (pos > 0) {
+		return (size_t) pos;
+	}
+	if (pos == 0) {
+		return 1;
+	}
+	if (pos < -(lua_Integer) len) {
+		return 1;
+	}
+	return len + (size_t) pos + 1;
+}
+
+/* lstrlib's getendpos: an optional end position clipped to [0, len]. */
+static size_t _luaQEndpos(lua_Integer pos, size_t len) {
+	if (pos > (lua_Integer) len) {
+		return len;
+	}
+	if (pos >= 0) {
+		return (size_t) pos;
+	}
+	if (pos < -(lua_Integer) len) {
+		return 0;
+	}
+	return len + (size_t) pos + 1;
+}
+
+/* base + backtracking term for one pattern call (find/match/gsub
+ * shape), or the literal-scan shape when `findPlain`. Handles the
+ * documented pattern-length cap and the unlimited fast path. Returns 0
+ * to continue; otherwise the caller returns the value (quota error
+ * raised, nothing delegated). */
+static int _luaQuotaPatternPrecharge(lua_State* lua, struct mScriptEngineContextLua* luaContext, const char* s, size_t nEff, const char* p, size_t plen, bool findPlain, bool anchored, bool startsFactor) {
+	uint64_t base = nEff / _LUAQ_WORK_CHARGE_DIVISOR + plen / _LUAQ_WORK_CHARGE_DIVISOR + 1;
+	if (!luaContext->instructionLimit) {
+		/* unlimited: the cheap base counter only — no analysis/scans */
+		return _luaQuotaPrecharge(lua, luaContext, base);
+	}
+	if (findPlain) {
+		/* plain find (find with plain=true): lstrlib's lmemfind scans
+		 * the effective subject for the first needle byte and compares
+		 * up to the whole needle at every candidate — base plus
+		 * F * min(len,64)/16 (F = candidates; the scan stops once past
+		 * the budget, and len<=1 needles skip it: nothing to compare). */
+		uint64_t term = 0;
+		if (plen >= 2) {
+			uint64_t minW = plen < 64 ? plen : 64;
+			uint64_t remaining = _luaQuotaRemaining(luaContext);
+			uint64_t fcap = remaining > _LUAQ_TERM_SAT / 16 ? _LUAQ_TERM_SAT : remaining * 16 / minW + 1;
+			uint8_t needle[32];
+			bool over;
+			uint64_t f;
+			unsigned char first = (unsigned char) p[0];
+			memset(needle, 0, sizeof(needle));
+			needle[first >> 3] = (uint8_t) (1u << (first & 7));
+			f = _luaQCountInSet(needle, s, nEff, fcap, &over);
+			term = over ? _LUAQ_TERM_SAT : f * minW / 16;
+		}
+		return _luaQuotaPrecharge(lua, luaContext, base + term);
+	}
+	size_t plenEff = plen;
+	if (anchored && plen > 0 && p[0] == '^') {
+		--plenEff;
+	}
+	if (plenEff > _LUAQ_PATTERN_MAX) {
+		/* documented cap: reject instead of analyzing a runaway pattern */
+		luaContext->quotaExceeded = true;
+		return _luaQuotaRaise(lua, "mQMsgWork");
+	}
+	uint64_t term = 0;
+	if (!_luaQuotaAnalyzePattern(s, nEff, p, plen, anchored, startsFactor, _luaQuotaRemaining(luaContext), &term, NULL)) {
+		return 0; /* item allocation failed: delegate uncharged (fail-open) */
+	}
+	return _luaQuotaPrecharge(lua, luaContext, base + term);
+}
+
+
+/* Length estimate for the table.* wrappers: stock ltablib accepts a
+ * table OR a userdata with __len/__index/__newindex metamethods
+ * (checktab/aux_getn), and mGBA's list/table objects are exactly that
+ * shape — charging only real tables would leave those calls
+ * unestimated (coordinator fix). Returns false for shapes stock would
+ * reject anyway (delegate for its own error). luaL_len may run a Lua
+ * __len metamethod: hook-counted like any VM work. */
+static bool _luaQTableLen(lua_State* lua, int idx, size_t* out) {
+#if LUA_VERSION_NUM >= 503
+	if (lua_istable(lua, idx)) {
+		*out = (size_t) lua_rawlen(lua, idx);
+		return true;
+	}
+	if (lua_isuserdata(lua, idx) && luaL_getmetafield(lua, idx, "__len")) {
+		lua_pop(lua, 1);
+		lua_Integer n = luaL_len(lua, idx);
+		*out = n > 0 ? (size_t) n : 0;
+		return true;
+	}
+	return false;
+#else
+	UNUSED(lua);
+	UNUSED(idx);
+	*out = 0;
+	return false;
+#endif
+}
 
 /* collectgarbage: a full collection or step traces the whole live heap, work
  * proportional to memoryUsed rather than to new allocations, so it is charged
@@ -967,29 +1930,882 @@ static int _luaQuotaStringRep(lua_State* lua) {
 	return lua_gettop(lua);
 }
 
-/* table.concat: the result buffer is allocated through the Lua allocator,
- * so its bytes are already charged by _luaQuotaAlloc; this wrapper only adds
- * the deadline checkpoints around the (potentially long) coercion and copy
- * work. */
+/* table.concat: the result buffer is allocated through the Lua
+ * allocator, so its bytes are already charged by _luaQuotaAlloc; this
+ * wrapper adds the per-element coercion/copy work (one unit per
+ * element in [i, j] — not proportional to allocations when the
+ * elements are tiny) plus the deadline checkpoints around the
+ * (potentially long) walk. */
 static int _luaQuotaTableConcat(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	if (luaContext->instructionLimit && _luaQuotaDeadlineTripped(luaContext)) {
-		luaContext->quotaExceeded = true;
-		return _luaQuotaRaise(lua, "mQMsgTime");
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
 	}
-	lua_getfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_TABLE_CONCAT);
+	int top = lua_gettop(lua);
+	size_t catN = 0;
+	if ((top < 2 || lua_type(lua, 2) == LUA_TSTRING || lua_type(lua, 2) == LUA_TNUMBER)
+	    && (top < 3 || lua_isnoneornil(lua, 3) || lua_isnumber(lua, 3))
+	    && (top < 4 || lua_isnoneornil(lua, 4) || lua_isnumber(lua, 4))
+	    && luaContext->invokeDepth > 0 && _luaQTableLen(lua, 1, &catN)) {
+		uint64_t elems;
+#if LUA_VERSION_NUM >= 503
+		size_t n = catN;
+		if (top >= 3 || top >= 4) {
+			lua_Integer i = top >= 3 && !lua_isnoneornil(lua, 3) ? lua_tointeger(lua, 3) : 1;
+			lua_Integer last = top >= 4 && !lua_isnoneornil(lua, 4) ? lua_tointeger(lua, 4) : (lua_Integer) n;
+			if (last < i) {
+				elems = 0;
+			} else if (i > 0 || last < LUA_MAXINTEGER + i) {
+				elems = (uint64_t) (last - i) + 1;
+			} else {
+				elems = _LUAQ_TERM_SAT; /* range overflow: certainly over budget */
+			}
+		} else {
+			elems = n;
+		}
+#else
+		/* Lua 5.1/5.2 have no lua_rawlen: deadline checkpoints only
+		 * (the allocator still charges the result buffer). */
+		elems = 0;
+#endif
+		trip = _luaQuotaPrecharge(lua, luaContext, elems + 1);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_TABLE_CONCAT);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* string.find / string.match (lstrlib's str_find_aux): base over the
+ * effective subject — the init offset mirrors posrelatI, and an init
+ * past the end is stock's immediate cheap fail (delegated uncharged) —
+ * plus the pattern term; find with a truthy 4th argument (plain=true)
+ * switches to the literal-scan model. Number subjects/patterns coerce
+ * exactly like stock (lua_tolstring), and non-estimable shapes
+ * delegate so the original raises its own error text. */
+static int _luaQuotaFindMatchAux(lua_State* lua, bool find) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	const char* origKey = find ? _LUAQ_ORIG_STRING_FIND : _LUAQ_ORIG_STRING_MATCH;
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	size_t ls = 0;
+	size_t lp = 0;
+	const char* s = lua_tolstring(lua, 1, &ls);
+	const char* p = lua_tolstring(lua, 2, &lp);
+	if (s && p && (lua_isnoneornil(lua, 3) || lua_isnumber(lua, 3))) {
+		const char* sEff = s;
+		size_t nEff = ls;
+		bool cheapFail = false;
+		if (!lua_isnoneornil(lua, 3)) {
+			size_t init0 = _luaQPosrelatI(lua_tointeger(lua, 3), ls) - 1;
+			if (init0 > ls) {
+				cheapFail = true; /* stock returns fail immediately */
+			} else {
+				sEff = s + init0;
+				nEff = ls - init0;
+			}
+		}
+		if (!cheapFail && luaContext->invokeDepth > 0) {
+			bool anchored = lp > 0 && p[0] == '^';
+			trip = _luaQuotaPatternPrecharge(lua, luaContext, sEff, nEff, p, lp,
+				find && lua_toboolean(lua, 4), anchored, !anchored);
+			if (trip) {
+				return trip;
+			}
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, origKey);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+static int _luaQuotaStringFind(lua_State* lua) {
+	return _luaQuotaFindMatchAux(lua, true);
+}
+
+static int _luaQuotaStringMatch(lua_State* lua) {
+	return _luaQuotaFindMatchAux(lua, false);
+}
+
+/* The gmatch iterator wrapper (upvalues: engine context, the original
+ * iterator closure, the state table). Charging: the first iteration
+ * carries the full dangerous term (it scans from the start position),
+ * later ones the per-start term; once the original has returned
+ * nothing, only a token counter charge remains — and the wrapper then
+ * returns no values itself, which is observably identical to stock
+ * 5.4 (after a not-found call the original's next scan repeats and
+ * finds the same lastmatch, i.e. also nothing). */
+static int _luaQuotaGmatchIter(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	if (luaContext->invokeDepth == 0) {
+		/* host setup never charges (the wrapper is still installed so a
+		 * later re-enable cannot skip it) */
+		int nargs = lua_gettop(lua);
+		lua_pushvalue(lua, lua_upvalueindex(2));
+		lua_insert(lua, 1);
+		lua_call(lua, nargs, LUA_MULTRET);
+		return lua_gettop(lua);
+	}
+	lua_getfield(lua, lua_upvalueindex(3), "d");
+	bool done = lua_toboolean(lua, -1) != 0;
+	lua_getfield(lua, lua_upvalueindex(3), "f");
+	bool first = lua_toboolean(lua, -1) != 0;
+	lua_getfield(lua, lua_upvalueindex(3), "z");
+	bool lazy = lua_toboolean(lua, -1) != 0;
+	lua_pop(lua, 3);
+	if (done) {
+		/* token charge only; the count hook catches any loop that keeps
+		 * calling a finished iterator */
+		_luaQuotaCharge(luaContext, 1);
+		return 0;
+	}
+	if (lazy && luaContext->instructionLimit) {
+		/* The iterator was created while no limit was armed, so its terms
+		 * were not computed (keeping unlimited mode cheap). A limit is
+		 * armed now: analyze BEFORE delegating — the subject and pattern
+		 * are the original closure's first two upvalues (lstrlib keeps
+		 * them there to keep them alive) — so a catastrophic shape is
+		 * still rejected up front instead of running unbounded inside
+		 * one C call. */
+		lua_pushvalue(lua, lua_upvalueindex(2));
+		lua_getupvalue(lua, -1, 1);
+		lua_getupvalue(lua, -2, 2);
+		size_t ls = 0;
+		size_t lp = 0;
+		const char* s = lua_tolstring(lua, -2, &ls);
+		const char* p = lua_tolstring(lua, -1, &lp);
+		if (p && lp > _LUAQ_PATTERN_MAX) {
+			lua_pop(lua, 3);
+			luaContext->quotaExceeded = true;
+			return _luaQuotaRaise(lua, "mQMsgWork");
+		}
+		if (s && p) {
+			uint64_t ft = 0;
+			uint64_t it = 0;
+			_luaQuotaAnalyzePattern(s, ls, p, lp, false, true, _luaQuotaRemaining(luaContext), &ft, &it);
+			lua_pushinteger(lua, (lua_Integer) (4 + ft));
+			lua_setfield(lua, lua_upvalueindex(3), "c1");
+			lua_pushinteger(lua, (lua_Integer) (4 + it));
+			lua_setfield(lua, lua_upvalueindex(3), "c2");
+		}
+		lua_pop(lua, 3);
+		lua_pushboolean(lua, false);
+		lua_setfield(lua, lua_upvalueindex(3), "z");
+	}
+	lua_getfield(lua, lua_upvalueindex(3), first ? "c1" : "c2");
+	uint64_t charge = (uint64_t) lua_tointeger(lua, -1);
+	lua_pop(lua, 1);
+	/* Coordinator fix: the first flag is cleared only after the delegate
+	 * actually ran (below). Clearing it before the pre-charge let a
+	 * retry after a quota trip re-enter with the small per-iteration
+	 * charge while the iterator position had never advanced — the full
+	 * first-scan backtracking then ran under-charged. */
+	trip = _luaQuotaPrecharge(lua, luaContext, charge);
+	if (trip) {
+		return trip;
+	}
+	int nargs = lua_gettop(lua);
+	lua_pushvalue(lua, lua_upvalueindex(2));
 	lua_insert(lua, 1);
-	lua_call(lua, lua_gettop(lua) - 1, LUA_MULTRET);
-	if (luaContext->instructionLimit && _luaQuotaDeadlineTripped(luaContext)) {
-		luaContext->quotaExceeded = true;
-		return _luaQuotaRaise(lua, "mQMsgTime");
+	lua_call(lua, nargs, LUA_MULTRET);
+	int nres = lua_gettop(lua);
+	/* State transitions before the deadline checkpoint: a time trip
+	 * after a not-found scan must not leave the iterator armed to
+	 * rescan the whole subject on the next call. */
+	if (first) {
+		lua_pushboolean(lua, false);
+		lua_setfield(lua, lua_upvalueindex(3), "f");
 	}
-	return lua_gettop(lua);
+	if (nres == 0) {
+		/* the original found nothing: mark done for every later call */
+		lua_pushboolean(lua, true);
+		lua_setfield(lua, lua_upvalueindex(3), "d");
+	}
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* string.gmatch: the original builds its iterator lazily (matching
+ * happens per call), so creation charges only the base and the
+ * returned iterator is wrapped so every step is charged. Iterators
+ * created while no limit is armed defer their analysis to the first
+ * iteration under an armed limit (see _luaQuotaGmatchIter) so the
+ * SetQuota(0) -> create -> re-enable sequence cannot run a
+ * catastrophic pattern unestimated. */
+static int _luaQuotaStringGmatch(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	size_t ls = 0;
+	size_t lp = 0;
+	const char* s = lua_tolstring(lua, 1, &ls);
+	const char* p = lua_tolstring(lua, 2, &lp);
+	if (s && p && (lua_isnoneornil(lua, 3) || lua_isnumber(lua, 3))) {
+		if (luaContext->invokeDepth > 0) {
+			uint64_t base = ls / _LUAQ_WORK_CHARGE_DIVISOR + lp / _LUAQ_WORK_CHARGE_DIVISOR + 1;
+			uint64_t firstTerm = 0;
+			uint64_t iterTerm = 0;
+			bool analyzed = false;
+			if (luaContext->instructionLimit) {
+				if (lp > _LUAQ_PATTERN_MAX) {
+					luaContext->quotaExceeded = true;
+					return _luaQuotaRaise(lua, "mQMsgWork");
+				}
+				/* gmatch tries every start position (the starts factor
+				 * is always on) and never strips '^' (a literal item
+				 * there, like lstrlib's match) */
+				_luaQuotaAnalyzePattern(s, ls, p, lp, false, true, _luaQuotaRemaining(luaContext), &firstTerm, &iterTerm);
+				analyzed = true;
+			}
+			trip = _luaQuotaPrecharge(lua, luaContext, base);
+			if (trip) {
+				return trip;
+			}
+			int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_GMATCH);
+			trip = _luaQuotaTimeTrip(lua, luaContext);
+			if (trip) {
+				return trip;
+			}
+			if (nres == 1 && lua_isfunction(lua, -1)) {
+				/* state table (mutable flags + precomputed charges; the
+				 * short keys are interned, so the per-iteration field
+				 * access never allocates). "z" marks terms that were not
+				 * computed because no limit was armed at creation; the
+				 * first iteration under an armed limit analyzes lazily
+				 * (see _luaQuotaGmatchIter). */
+				lua_createtable(lua, 0, 5);
+				lua_pushboolean(lua, true);
+				lua_setfield(lua, -2, "f"); /* first iteration pending */
+				lua_pushboolean(lua, false);
+				lua_setfield(lua, -2, "d"); /* done (original returned nothing) */
+				lua_pushboolean(lua, !analyzed);
+				lua_setfield(lua, -2, "z");
+				lua_pushinteger(lua, (lua_Integer) (4 + firstTerm));
+				lua_setfield(lua, -2, "c1");
+				lua_pushinteger(lua, (lua_Integer) (4 + iterTerm));
+				lua_setfield(lua, -2, "c2");
+				lua_pushlightuserdata(lua, luaContext);
+				lua_pushvalue(lua, -3); /* the original iterator */
+				lua_pushvalue(lua, -3); /* the state table */
+				lua_pushcclosure(lua, _luaQuotaGmatchIter, 3);
+				return 1;
+			}
+			return nres;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_GMATCH);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* string.gsub: the pattern model over the whole subject; the
+ * replacement machinery's result buffer stays allocator-charged and
+ * function/table replacements run as VM work (hook-counted). */
+static int _luaQuotaStringGsub(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	size_t ls = 0;
+	size_t lp = 0;
+	const char* s = lua_tolstring(lua, 1, &ls);
+	const char* p = lua_tolstring(lua, 2, &lp);
+	int tr = lua_gettop(lua) >= 3 ? lua_type(lua, 3) : LUA_TNONE;
+	bool trOk = tr == LUA_TNUMBER || tr == LUA_TSTRING || tr == LUA_TFUNCTION || tr == LUA_TTABLE;
+	bool maxOk = lua_isnoneornil(lua, 4) || (lua_gettop(lua) >= 4 && lua_isnumber(lua, 4));
+	if (s && p && trOk && maxOk && luaContext->invokeDepth > 0) {
+		bool anchored = lp > 0 && p[0] == '^';
+		trip = _luaQuotaPatternPrecharge(lua, luaContext, s, ls, p, lp, false, anchored, !anchored);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_GSUB);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* string.format: charge the format string, the string arguments and
+ * the widest parsed width/precision (a huge width like '%100000000d'
+ * is rejected up front; Lua itself caps real widths at two digits, but
+ * the charge keeps the conservative stance — some never-accepted specs
+ * are rejected before the original can raise its own error). */
+static int _luaQuotaStringFormat(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	size_t flen = 0;
+	const char* f = lua_tolstring(lua, 1, &flen);
+	if (f && luaContext->invokeDepth > 0) {
+		uint64_t charge = flen / _LUAQ_WORK_CHARGE_DIVISOR + 1;
+		if (luaContext->instructionLimit) {
+			uint64_t maxSpec = 0;
+			uint64_t strArgs = 0;
+			size_t i = 0;
+			while (i < flen) {
+				if (f[i] != '%') {
+					++i;
+					continue;
+				}
+				++i;
+				if (i < flen && f[i] == '%') {
+					++i; /* %% */
+					continue;
+				}
+				while (i < flen && (f[i] == '-' || f[i] == '+' || f[i] == '#' || f[i] == '0' || f[i] == ' ')) {
+					++i; /* flags */
+				}
+				uint64_t spec = 0;
+				while (i < flen && f[i] >= '0' && f[i] <= '9') {
+					if (spec < 1000000000) {
+						spec = spec * 10 + (uint64_t) (f[i] - '0');
+					}
+					++i; /* width */
+				}
+				if (i < flen && f[i] == '.') {
+					++i;
+					uint64_t prec = 0;
+					while (i < flen && f[i] >= '0' && f[i] <= '9') {
+						if (prec < 1000000000) {
+							prec = prec * 10 + (uint64_t) (f[i] - '0');
+						}
+						++i; /* precision */
+					}
+					if (prec > spec) {
+						spec = prec;
+					}
+				}
+				if (i < flen && f[i] && strchr(_luaQFormatConvs, f[i])) {
+					/* count the width/precision only for valid
+					 * conversion characters */
+					if (spec > maxSpec) {
+						maxSpec = spec;
+					}
+				}
+				if (i < flen) {
+					++i; /* the conversion char (or a bogus one: the original errors) */
+				}
+			}
+#if LUA_VERSION_NUM >= 503
+			{
+				int a;
+				for (a = 2; a <= lua_gettop(lua); ++a) {
+					if (lua_type(lua, a) == LUA_TSTRING) {
+						strArgs += (size_t) lua_rawlen(lua, a);
+					}
+				}
+			}
+#endif
+			charge = flen / _LUAQ_WORK_CHARGE_DIVISOR + strArgs / _LUAQ_WORK_CHARGE_DIVISOR + maxSpec / _LUAQ_WORK_CHARGE_DIVISOR + 1;
+		}
+		trip = _luaQuotaPrecharge(lua, luaContext, charge);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_FORMAT);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* string.byte: one integer pushed per byte in [i, j] (defaults like
+ * stock: j defaults to i; positions posrelatI/getendpos semantics). */
+static int _luaQuotaStringByte(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	size_t ls = 0;
+	const char* s = lua_tolstring(lua, 1, &ls);
+	int top = lua_gettop(lua);
+	if (s
+	    && (top < 2 || lua_isnoneornil(lua, 2) || lua_isnumber(lua, 2))
+	    && (top < 3 || lua_isnoneornil(lua, 3) || lua_isnumber(lua, 3))
+	    && luaContext->invokeDepth > 0) {
+		lua_Integer pi = top >= 2 && !lua_isnoneornil(lua, 2) ? lua_tointeger(lua, 2) : 1;
+		lua_Integer pj = pi;
+		if (top >= 3 && !lua_isnoneornil(lua, 3)) {
+			pj = lua_tointeger(lua, 3);
+		}
+		size_t posi = _luaQPosrelatI(pi, ls);
+		size_t pose = _luaQEndpos(pj, ls);
+		uint64_t range = posi <= pose ? (uint64_t) (pose - posi) + 1 : 0;
+		trip = _luaQuotaPrecharge(lua, luaContext, range / 4 + 1);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_BYTE);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* string.pack: the format walk plus every string argument's bytes (the
+ * result buffer is allocator-charged too — deliberate double
+ * accounting, like string.rep). */
+static int _luaQuotaStringPack(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	size_t flen = 0;
+	const char* f = lua_tolstring(lua, 1, &flen);
+	if (f && luaContext->invokeDepth > 0) {
+		uint64_t strArgs = 0;
+#if LUA_VERSION_NUM >= 503
+		{
+			int a;
+			for (a = 2; a <= lua_gettop(lua); ++a) {
+				if (lua_type(lua, a) == LUA_TSTRING) {
+					strArgs += (size_t) lua_rawlen(lua, a);
+				}
+			}
+		}
+#endif
+		trip = _luaQuotaPrecharge(lua, luaContext, flen / _LUAQ_WORK_CHARGE_DIVISOR + strArgs / _LUAQ_WORK_CHARGE_DIVISOR + 1);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_PACK);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* string.unpack: the format walk plus the subject scan. */
+static int _luaQuotaStringUnpack(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	size_t flen = 0;
+	size_t slen = 0;
+	const char* f = lua_tolstring(lua, 1, &flen);
+	const char* s = lua_tolstring(lua, 2, &slen);
+	if (f && s && luaContext->invokeDepth > 0) {
+		trip = _luaQuotaPrecharge(lua, luaContext, (flen + slen) / _LUAQ_WORK_CHARGE_DIVISOR + 1);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_UNPACK);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* string.packsize: the format walk only (repetition counts are a
+ * single item; the size computation itself is O(format)). */
+static int _luaQuotaStringPacksize(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	size_t flen = 0;
+	const char* f = lua_tolstring(lua, 1, &flen);
+	if (f && luaContext->invokeDepth > 0) {
+		trip = _luaQuotaPrecharge(lua, luaContext, flen / _LUAQ_WORK_CHARGE_DIVISOR + 1);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_PACKSIZE);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* table.sort: n*ceil(log2(n+1)) comparisons plus the memcmp-prefix
+ * term (comparisons of default string elements compare byte by byte
+ * through common prefixes — sample elements 1, n/2, n for a
+ * representative length, clamped to 256). A comparator function runs
+ * as VM work on top (hook-counted), so it gets the same charge. */
+static int _luaQuotaTableSort(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	bool compOk = lua_isnoneornil(lua, 2) || (lua_gettop(lua) >= 2 && lua_isfunction(lua, 2));
+	size_t sortN = 0;
+	if (compOk && luaContext->invokeDepth > 0 && _luaQTableLen(lua, 1, &sortN)) {
+		uint64_t charge = 1;
+#if LUA_VERSION_NUM >= 503
+		size_t n = sortN;
+		if (n >= 2) {
+			int lg = 0;
+			uint64_t cmps;
+			size_t sampled = 0;
+			int k;
+			while (lg < 63 && (1ULL << lg) < (uint64_t) n + 1) {
+				++lg; /* ceil(log2(n+1)) */
+			}
+			cmps = (uint64_t) n * (uint64_t) lg;
+			if (lua_istable(lua, 1)) {
+				const lua_Integer idx[3] = { 1, (lua_Integer) (n / 2), (lua_Integer) n };
+				for (k = 0; k < 3; ++k) {
+					lua_rawgeti(lua, 1, idx[k]);
+					if (lua_type(lua, -1) == LUA_TSTRING) {
+						size_t l = (size_t) lua_rawlen(lua, -1);
+						if (l > sampled) {
+							sampled = l;
+						}
+					}
+					lua_pop(lua, 1);
+				}
+			}
+			if (sampled > 256) {
+				sampled = 256;
+			}
+			charge = cmps + cmps * sampled / _LUAQ_WORK_CHARGE_DIVISOR + 1;
+		}
+#else
+		/* Lua 5.1/5.2 have no lua_rawlen: delegate with deadline
+		 * checkpoints only. */
+#endif
+		trip = _luaQuotaPrecharge(lua, luaContext, charge);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_TABLE_SORT);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* table.move: one geti/seti pair per element in [f, e] (counted with
+ * lstrlib's overflow guard). */
+static int _luaQuotaTableMove(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	bool nums = lua_isnumber(lua, 2) && lua_isnumber(lua, 3) && lua_isnumber(lua, 4);
+	bool destOk = lua_isnoneornil(lua, 5) || (lua_gettop(lua) >= 5 && (lua_istable(lua, 5) || lua_isuserdata(lua, 5)));
+	if ((lua_istable(lua, 1) || lua_isuserdata(lua, 1)) && nums && destOk && luaContext->invokeDepth > 0) {
+		uint64_t count = 0;
+#if LUA_VERSION_NUM >= 503
+		{
+			lua_Integer f = lua_tointeger(lua, 2);
+			lua_Integer e = lua_tointeger(lua, 3);
+			if (e >= f) {
+				if (f > 0 || e < LUA_MAXINTEGER + f) {
+					count = (uint64_t) (e - f) + 1;
+				} else {
+					count = _LUAQ_TERM_SAT; /* overflow: certainly over budget */
+				}
+			}
+		}
+#endif
+		trip = _luaQuotaPrecharge(lua, luaContext, count + 1);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_TABLE_MOVE);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* table.insert: append (charge 1) or pos-shift (rawlen+1-pos elements
+ * moved up; pos validation like stock, so out-of-range positions
+ * delegate to the original's own error). */
+static int _luaQuotaTableInsert(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	int top = lua_gettop(lua);
+	size_t insN = 0;
+	bool shape = (top == 2 || (top == 3 && lua_isnumber(lua, 2))) && _luaQTableLen(lua, 1, &insN);
+	if (shape && luaContext->invokeDepth > 0) {
+		uint64_t charge = 1;
+#if LUA_VERSION_NUM >= 503
+		if (top == 3) {
+			size_t n = insN;
+			lua_Integer pos = lua_tointeger(lua, 2);
+			if (pos >= 1 && pos <= (lua_Integer) n + 1) {
+				charge = (uint64_t) ((lua_Integer) n + 1 - pos) + 1;
+			}
+		}
+#endif
+		trip = _luaQuotaPrecharge(lua, luaContext, charge);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_TABLE_INSERT);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* table.remove: pos defaults to rawlen (stock), pos in [1, rawlen+1];
+ * the shift moves rawlen-pos elements down. */
+static int _luaQuotaTableRemove(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	size_t remN = 0;
+	bool shape = (lua_isnoneornil(lua, 2) || (lua_gettop(lua) >= 2 && lua_isnumber(lua, 2))) && _luaQTableLen(lua, 1, &remN);
+	if (shape && luaContext->invokeDepth > 0) {
+		uint64_t charge = 1;
+#if LUA_VERSION_NUM >= 503
+		{
+			size_t n = remN;
+			if (!lua_isnoneornil(lua, 2)) {
+				lua_Integer pos = lua_tointeger(lua, 2);
+				if (pos >= 1 && pos <= (lua_Integer) n + 1 && pos <= (lua_Integer) n) {
+					charge = (uint64_t) ((lua_Integer) n - pos) + 1;
+				}
+			}
+		}
+#endif
+		trip = _luaQuotaPrecharge(lua, luaContext, charge);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_TABLE_REMOVE);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* table.unpack: one pushed value per element in [i, j] (j defaults to
+ * rawlen); huge ranges also hit the stack-growth allocator cap. */
+static int _luaQuotaTableUnpack(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	int top = lua_gettop(lua);
+	size_t unpN = 0;
+	bool shape = (top < 2 || lua_isnoneornil(lua, 2) || lua_isnumber(lua, 2))
+	    && (top < 3 || lua_isnoneornil(lua, 3) || lua_isnumber(lua, 3))
+	    && _luaQTableLen(lua, 1, &unpN);
+	if (shape && luaContext->invokeDepth > 0) {
+		uint64_t range = 0;
+#if LUA_VERSION_NUM >= 503
+		{
+			size_t n = unpN;
+			lua_Integer i = top >= 2 && !lua_isnoneornil(lua, 2) ? lua_tointeger(lua, 2) : 1;
+			lua_Integer e = top >= 3 && !lua_isnoneornil(lua, 3) ? lua_tointeger(lua, 3) : (lua_Integer) n;
+			if (e >= i) {
+				if (i > 0 || e < LUA_MAXINTEGER + i) {
+					range = (uint64_t) (e - i) + 1;
+				} else {
+					range = _LUAQ_TERM_SAT;
+				}
+			}
+		}
+#endif
+		trip = _luaQuotaPrecharge(lua, luaContext, range / 2);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_TABLE_UNPACK);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* utf8.len/codepoint/offset all walk a string subject as their first
+ * argument; the per-call work is linear in it (decoder + position
+ * math). The utf8 table itself may be absent (pre-5.3 hosts, stripped
+ * libraries) — installation is guarded in _luaQuotaInstallWrappers. */
+static int _luaQuotaUtf8Subject(lua_State* lua, const char* origKey) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	size_t ls = 0;
+	const char* s = lua_tolstring(lua, 1, &ls);
+	if (s && luaContext->invokeDepth > 0) {
+		trip = _luaQuotaPrecharge(lua, luaContext, ls / _LUAQ_WORK_CHARGE_DIVISOR + 1);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, origKey);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+static int _luaQuotaUtf8Len(lua_State* lua) {
+	return _luaQuotaUtf8Subject(lua, _LUAQ_ORIG_UTF8_LEN);
+}
+
+static int _luaQuotaUtf8Codepoint(lua_State* lua) {
+	return _luaQuotaUtf8Subject(lua, _LUAQ_ORIG_UTF8_CODEPOINT);
+}
+
+static int _luaQuotaUtf8Offset(lua_State* lua) {
+	return _luaQuotaUtf8Subject(lua, _LUAQ_ORIG_UTF8_OFFSET);
+}
+
+/* tonumber: only the string form walks bytes (a base conversion is
+ * O(len); plain number arguments are O(1) and delegate uncharged). */
+static int _luaQuotaTonumber(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	if (lua_type(lua, 1) == LUA_TSTRING && luaContext->invokeDepth > 0) {
+		size_t ls = 0;
+		lua_tolstring(lua, 1, &ls);
+		trip = _luaQuotaPrecharge(lua, luaContext, ls / _LUAQ_WORK_CHARGE_DIVISOR + 1);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_TONUMBER);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* rawequal: two strings compare byte-wise (up to the shorter length;
+ * equal lengths memcmp the whole string) — everything else is an O(1)
+ * pointer/number compare that delegates uncharged. */
+static int _luaQuotaRawequal(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	if (lua_type(lua, 1) == LUA_TSTRING && lua_type(lua, 2) == LUA_TSTRING && luaContext->invokeDepth > 0) {
+		size_t l1 = 0;
+		size_t l2 = 0;
+		lua_tolstring(lua, 1, &l1);
+		lua_tolstring(lua, 2, &l2);
+		uint64_t m = l1 < l2 ? l1 : l2;
+		trip = _luaQuotaPrecharge(lua, luaContext, m / _LUAQ_WORK_CHARGE_DIVISOR + 1);
+		if (trip) {
+			return trip;
+		}
+	}
+	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_RAWEQUAL);
+	trip = _luaQuotaTimeTrip(lua, luaContext);
+	if (trip) {
+		return trip;
+	}
+	return nres;
+}
+
+/* Stash t[name] in the registry under `regKey` (the originals are only
+ * reachable from C). Returns true — and stashes — only when the field
+ * actually holds a function, so absent library functions (table.move
+ * before 5.3, a stripped utf8, host removals) keep their exact
+ * "attempt to call a nil value" behavior instead of growing a wrapper. */
+static bool _luaQuotaStash(lua_State* lua, int tableIdx, const char* name, const char* regKey) {
+	bool isfn;
+	lua_getfield(lua, tableIdx, name);
+	isfn = lua_isfunction(lua, -1) != 0;
+	if (isfn) {
+		lua_setfield(lua, LUA_REGISTRYINDEX, regKey);
+	} else {
+		lua_pop(lua, 1);
+	}
+	return isfn;
+}
+
+/* Stash a global (same contract as _luaQuotaStash). */
+static bool _luaQuotaStashGlobal(lua_State* lua, const char* name, const char* regKey) {
+	bool isfn;
+	lua_getglobal(lua, name);
+	isfn = lua_isfunction(lua, -1) != 0;
+	if (isfn) {
+		lua_setfield(lua, LUA_REGISTRYINDEX, regKey);
+	} else {
+		lua_pop(lua, 1);
+	}
+	return isfn;
+}
+
+/* Install `wrapper` as t[name] (the stashed original stays in the
+ * registry); the engine context rides as upvalue 1, like every
+ * wrapper. Only called for fields whose original was stashed. */
+static void _luaQuotaInstall(lua_State* lua, int tableIdx, const char* name, lua_CFunction wrapper, struct mScriptEngineContextLua* luaContext) {
+	lua_pushlightuserdata(lua, luaContext);
+	lua_pushcclosure(lua, wrapper, 1);
+	lua_setfield(lua, tableIdx, name);
 }
 
 static void _luaQuotaInstallWrappers(struct mScriptEngineContextLua* luaContext) {
 	lua_State* lua = luaContext->lua;
-	/* Stash the originals in the registry before replacing the globals. */
+	/* Stash the originals in the registry before replacing anything. */
 	lua_getglobal(lua, "pcall");
 	lua_setfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_PCALL);
 	lua_getglobal(lua, "xpcall");
@@ -997,28 +2813,110 @@ static void _luaQuotaInstallWrappers(struct mScriptEngineContextLua* luaContext)
 
 	lua_getglobal(lua, "coroutine");
 	if (lua_istable(lua, -1)) {
-		lua_getfield(lua, -1, "create");
-		lua_setfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_CO_CREATE);
-		lua_getfield(lua, -1, "resume");
-		lua_setfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_CO_RESUME);
+		int co = lua_gettop(lua);
+		bool wrapIsFn = false;
+		_luaQuotaStash(lua, co, "create", _LUAQ_ORIG_CO_CREATE);
+		_luaQuotaStash(lua, co, "resume", _LUAQ_ORIG_CO_RESUME);
+		/* coroutine.wrap is reimplemented (adapted lcorolib), not
+		 * delegated: only wrap when the field actually held a function */
+		lua_getfield(lua, co, "wrap");
+		wrapIsFn = lua_isfunction(lua, -1) != 0;
+		lua_pop(lua, 1);
+		if (wrapIsFn) {
+			lua_pushlightuserdata(lua, luaContext);
+			lua_pushcclosure(lua, _luaQuotaCoWrap, 1);
+			lua_setfield(lua, co, "wrap");
+		}
 	}
 	lua_pop(lua, 1);
 
 	lua_getglobal(lua, "collectgarbage");
 	lua_setfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_COLLECTGARBAGE);
+
+	bool strOk[_LUAQ_STRING_WRAPPERS] = { false };
+	static const char* const strNames[_LUAQ_STRING_WRAPPERS] = {
+		"rep", "find", "match", "gmatch", "gsub", "format",
+		"byte", "pack", "unpack", "packsize"
+	};
+	static const char* const strKeys[_LUAQ_STRING_WRAPPERS] = {
+		_LUAQ_ORIG_STRING_REP, _LUAQ_ORIG_STRING_FIND, _LUAQ_ORIG_STRING_MATCH,
+		_LUAQ_ORIG_STRING_GMATCH, _LUAQ_ORIG_STRING_GSUB, _LUAQ_ORIG_STRING_FORMAT,
+		_LUAQ_ORIG_STRING_BYTE, _LUAQ_ORIG_STRING_PACK, _LUAQ_ORIG_STRING_UNPACK,
+		_LUAQ_ORIG_STRING_PACKSIZE
+	};
+	static const lua_CFunction strWrappers[_LUAQ_STRING_WRAPPERS] = {
+		_luaQuotaStringRep, _luaQuotaStringFind, _luaQuotaStringMatch,
+		_luaQuotaStringGmatch, _luaQuotaStringGsub, _luaQuotaStringFormat,
+		_luaQuotaStringByte, _luaQuotaStringPack, _luaQuotaStringUnpack,
+		_luaQuotaStringPacksize
+	};
 	lua_getglobal(lua, "string");
 	if (lua_istable(lua, -1)) {
-		lua_getfield(lua, -1, "rep");
-		lua_setfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_STRING_REP);
-	}
-	lua_pop(lua, 1);
-	lua_getglobal(lua, "table");
-	if (lua_istable(lua, -1)) {
-		lua_getfield(lua, -1, "concat");
-		lua_setfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_TABLE_CONCAT);
+		int st = lua_gettop(lua);
+		int i;
+		for (i = 0; i < _LUAQ_STRING_WRAPPERS; ++i) {
+			strOk[i] = _luaQuotaStash(lua, st, strNames[i], strKeys[i]);
+		}
+		for (i = 0; i < _LUAQ_STRING_WRAPPERS; ++i) {
+			if (strOk[i]) {
+				_luaQuotaInstall(lua, st, strNames[i], strWrappers[i], luaContext);
+			}
+		}
 	}
 	lua_pop(lua, 1);
 
+	bool tblOk[_LUAQ_TABLE_WRAPPERS] = { false };
+	static const char* const tblNames[_LUAQ_TABLE_WRAPPERS] = {
+		"concat", "sort", "move", "insert", "remove", "unpack"
+	};
+	static const char* const tblKeys[_LUAQ_TABLE_WRAPPERS] = {
+		_LUAQ_ORIG_TABLE_CONCAT, _LUAQ_ORIG_TABLE_SORT, _LUAQ_ORIG_TABLE_MOVE,
+		_LUAQ_ORIG_TABLE_INSERT, _LUAQ_ORIG_TABLE_REMOVE, _LUAQ_ORIG_TABLE_UNPACK
+	};
+	static const lua_CFunction tblWrappers[_LUAQ_TABLE_WRAPPERS] = {
+		_luaQuotaTableConcat, _luaQuotaTableSort, _luaQuotaTableMove,
+		_luaQuotaTableInsert, _luaQuotaTableRemove, _luaQuotaTableUnpack
+	};
+	lua_getglobal(lua, "table");
+	if (lua_istable(lua, -1)) {
+		int tb = lua_gettop(lua);
+		int i;
+		for (i = 0; i < _LUAQ_TABLE_WRAPPERS; ++i) {
+			tblOk[i] = _luaQuotaStash(lua, tb, tblNames[i], tblKeys[i]);
+		}
+		for (i = 0; i < _LUAQ_TABLE_WRAPPERS; ++i) {
+			if (tblOk[i]) {
+				_luaQuotaInstall(lua, tb, tblNames[i], tblWrappers[i], luaContext);
+			}
+		}
+	}
+	lua_pop(lua, 1);
+
+	/* The utf8 library exists from Lua 5.3 and may additionally be
+	 * stripped by a host: guarded, so its absence changes nothing. */
+	bool u8Len = false, u8Code = false, u8Offset = false;
+	lua_getglobal(lua, "utf8");
+	if (lua_istable(lua, -1)) {
+		int u8 = lua_gettop(lua);
+		u8Len = _luaQuotaStash(lua, u8, "len", _LUAQ_ORIG_UTF8_LEN);
+		u8Code = _luaQuotaStash(lua, u8, "codepoint", _LUAQ_ORIG_UTF8_CODEPOINT);
+		u8Offset = _luaQuotaStash(lua, u8, "offset", _LUAQ_ORIG_UTF8_OFFSET);
+		if (u8Len) {
+			_luaQuotaInstall(lua, u8, "len", _luaQuotaUtf8Len, luaContext);
+		}
+		if (u8Code) {
+			_luaQuotaInstall(lua, u8, "codepoint", _luaQuotaUtf8Codepoint, luaContext);
+		}
+		if (u8Offset) {
+			_luaQuotaInstall(lua, u8, "offset", _luaQuotaUtf8Offset, luaContext);
+		}
+	}
+	lua_pop(lua, 1);
+
+	bool tonOk = _luaQuotaStashGlobal(lua, "tonumber", _LUAQ_ORIG_TONUMBER);
+	bool rawOk = _luaQuotaStashGlobal(lua, "rawequal", _LUAQ_ORIG_RAWEQUAL);
+
+	/* Replace the anti-bypass globals. */
 	lua_pushlightuserdata(lua, luaContext);
 	lua_pushcclosure(lua, _luaQuotaPcall, 1);
 	lua_setglobal(lua, "pcall");
@@ -1031,35 +2929,32 @@ static void _luaQuotaInstallWrappers(struct mScriptEngineContextLua* luaContext)
 	lua_pushcclosure(lua, _luaQuotaCollectgarbage, 1);
 	lua_setglobal(lua, "collectgarbage");
 
-	lua_getglobal(lua, "string");
-	if (lua_istable(lua, -1)) {
+	if (tonOk) {
 		lua_pushlightuserdata(lua, luaContext);
-		lua_pushcclosure(lua, _luaQuotaStringRep, 1);
-		lua_setfield(lua, -2, "rep");
+		lua_pushcclosure(lua, _luaQuotaTonumber, 1);
+		lua_setglobal(lua, "tonumber");
 	}
-	lua_pop(lua, 1);
-
-	lua_getglobal(lua, "table");
-	if (lua_istable(lua, -1)) {
+	if (rawOk) {
 		lua_pushlightuserdata(lua, luaContext);
-		lua_pushcclosure(lua, _luaQuotaTableConcat, 1);
-		lua_setfield(lua, -2, "concat");
+		lua_pushcclosure(lua, _luaQuotaRawequal, 1);
+		lua_setglobal(lua, "rawequal");
 	}
-	lua_pop(lua, 1);
 
 	lua_getglobal(lua, "coroutine");
 	if (lua_istable(lua, -1)) {
-		lua_pushlightuserdata(lua, luaContext);
-		lua_pushcclosure(lua, _luaQuotaCoResume, 1);
-		lua_setfield(lua, -2, "resume");
-
-		lua_pushlightuserdata(lua, luaContext);
-		lua_pushcclosure(lua, _luaQuotaCoCreate, 1);
-		lua_setfield(lua, -2, "create");
-
-		lua_pushlightuserdata(lua, luaContext);
-		lua_pushcclosure(lua, _luaQuotaCoWrap, 1);
-		lua_setfield(lua, -2, "wrap");
+		int co = lua_gettop(lua);
+		if (lua_getfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_CO_RESUME) == LUA_TFUNCTION) {
+			lua_pop(lua, 1);
+			_luaQuotaInstall(lua, co, "resume", _luaQuotaCoResume, luaContext);
+		} else {
+			lua_pop(lua, 1);
+		}
+		if (lua_getfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_CO_CREATE) == LUA_TFUNCTION) {
+			lua_pop(lua, 1);
+			_luaQuotaInstall(lua, co, "create", _luaQuotaCoCreate, luaContext);
+		} else {
+			lua_pop(lua, 1);
+		}
 	}
 	lua_pop(lua, 1);
 }
@@ -1147,9 +3042,12 @@ struct mScriptEngineContext* _luaCreate(struct mScriptEngine2* engine, struct mS
 	lua_pushcclosure(luaContext->lua, _luaInvokeProtected, 1);
 	lua_setfield(luaContext->lua, LUA_REGISTRYINDEX, "mInvThunk");
 
-	/* Replace pcall/xpcall/coroutine.resume/create/wrap and the heavy-C
-	 * collectgarbage/string.rep/table.concat with quota-aware wrappers
-	 * before any script (or socket prelude) code can run. */
+	/* Replace pcall/xpcall/coroutine.resume/create/wrap, the baseline
+	 * globals tonumber/rawequal, and the heavy-C library family
+	 * (collectgarbage, string.rep/find/match/gmatch/gsub/format/byte/
+	 * pack/unpack/packsize, table.concat/sort/move/insert/remove/unpack,
+	 * utf8.len/codepoint/offset) with quota-aware wrappers before any
+	 * script (or socket prelude) code can run. */
 	_luaQuotaInstallWrappers(luaContext);
 
 	_luaNewMetatable(luaContext->lua, "mSTStruct", _mSTStruct);

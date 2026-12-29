@@ -1,8 +1,11 @@
 // Family Mode Lua quota + lifecycle proof. Runs against the wasm module and
-// asserts every scenario of issue #27 (wave 3): quota regression, instruction
-// containment (incl. pcall/coroutine bypass attempts), memory containment,
-// runtime-error survival, deferred-init lifecycle, restart semantics, and
-// pcall/coroutine pass-through fidelity. Synthetic scripts only, no ROM.
+// asserts every scenario of issue #27 (wave 3) plus the FIX2 re-review
+// coverage: quota regression, instruction containment (incl. pcall/coroutine
+// bypass attempts), memory containment, runtime-error survival, deferred-init
+// lifecycle, restart semantics, pcall/coroutine pass-through fidelity, and
+// the heavy-C containment + fidelity of the pre-charging wrapper family
+// (pattern backtracking q, plain find r, wrapper fidelity s, other heavy C t).
+// Synthetic scripts only, no ROM.
 //
 // Any failed assertion throws; the runner reports the error and exits nonzero.
 
@@ -808,7 +811,445 @@ export async function runQuotaProof(Module, syntheticSource) {
       };
     }
 
-    result.asserts = 'all scenarios a-p passed';
+    // ---- q. pattern backtracking containment at DEFAULT quota ----
+    {
+      // The exact re-review probe and its siblings: an anchored 12-star
+      // pattern over 'a'*48..'b' backtracks for >15 s per call while the
+      // quota never fires (non-allocating C work the count hook cannot
+      // see). The pre-charge estimate must reject every variant BEFORE
+      // the matcher runs — each frame, with the host still advancing.
+      // Frame callbacks rotate: method-syntax find (the exact probe),
+      // string.match, string.gsub, a gmatch iterator's first call, and a
+      // pcall-wrapped variant (the quota error must not be escapable).
+      const pat = `^${'a*'.repeat(12)}c$`;
+      restartWith([
+        'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+        's = string.rep("a", 48) .. "b"',
+        `pat = ${JSON.stringify(pat)}`,
+        'callbacks:add("frame", function()',
+        '  local v = (frame_n or 0) + 1',
+        '  frame_n = v',
+        '  if v % 5 == 1 then',
+        '    return s:find(pat)          -- method syntax, anchored 12-star (the exact probe)',
+        '  elseif v % 5 == 2 then',
+        '    return string.match(s, pat)',
+        '  elseif v % 5 == 3 then',
+        '    return string.gsub(s, pat, "x")',
+        '  elseif v % 5 == 4 then',
+        '    local it = s:gmatch(pat)',
+        '    return it()                 -- first iteration charges the full term',
+        '  else',
+        '    return pcall(function() return s:find(pat) end)  -- must not escape',
+        '  end',
+        'end)',
+      ].join('\n'));
+      const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+      const ms20 = runFrames(20);
+      const hostFrames = readGlobal('host_frames');
+      const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+      const code = stat(STAT.LAST_ERROR_CODE);
+      const msg = copyLastError();
+      expect(hostFrames >= 20, 'scenario q: frames must keep advancing', { hostFrames });
+      expect(quotaErrors >= 20, 'scenario q: every frame must end in a quota error', { quotaErrors });
+      expect(code === ERR.QUOTA_INSTR, 'scenario q: error code should be quota-instructions', { code });
+      expect(msg.text.includes('MGS_QUOTA') && msg.text.includes('instruction'),
+        'scenario q: message should carry the MGS_QUOTA instruction marker', msg);
+      expect(ms20 < 2000, 'scenario q: contained ~instant (one uncontained call was >15 s)', { ms20 });
+      result.scenarios.q_pattern_backtracking = {
+        probe: `s:find('${pat}') on 48x'a'+'b' + match/gsub/gmatch/pcall variants`,
+        quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
+      };
+    }
+
+    // ---- r. plain-find loops on a 4 MiB string at DEFAULT quota ----
+    {
+      // Reviewer probe 2: a loop of plain find over a 4 MiB subject ran
+      // 871 ms per frame with the quota never firing. The n_eff/16 base
+      // charge alone contains it (~19 calls per 5M budget).
+      restartWith([
+        'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+        'big = string.rep("a", 4 * 1024 * 1024)',
+        'callbacks:add("frame", function()',
+        '  for i = 1, 100000 do',
+        '    big:find("b", 1, true)',
+        '  end',
+        'end)',
+      ].join('\n'));
+      const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+      const ms20 = runFrames(20);
+      const hostFrames = readGlobal('host_frames');
+      const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+      const code = stat(STAT.LAST_ERROR_CODE);
+      expect(hostFrames >= 20, 'scenario r (loop): frames must keep advancing', { hostFrames });
+      expect(quotaErrors >= 20, 'scenario r (loop): every frame must end in a quota error', { quotaErrors });
+      expect(code === ERR.QUOTA_INSTR, 'scenario r (loop): error code should be quota-instructions', { code });
+      expect(ms20 < 2000, 'scenario r (loop): contained (was 871 ms per frame)', { ms20 });
+      result.scenarios.r_plain_find_loop = {
+        probe: '100000x big:find("b", 1, true) on a 4 MiB subject',
+        quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
+      };
+
+      // Long-needle phase: a single plain find per frame with a 100001
+      // byte needle over a homogeneous 4 MiB subject — the F-term
+      // (candidate starts x needle-prefix compare) must reject it up
+      // front, every frame, fast.
+      restartWith([
+        'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+        'big = string.rep("a", 4 * 1024 * 1024)',
+        'needle = string.rep("a", 100000) .. "b"',
+        'callbacks:add("frame", function()',
+        '  return big:find(needle, 1, true)',
+        'end)',
+      ].join('\n'));
+      const quotaBefore2 = stat(STAT.QUOTA_ERROR_COUNT);
+      const ms20b = runFrames(20);
+      const hostFrames2 = readGlobal('host_frames');
+      const quotaErrors2 = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore2;
+      const code2 = stat(STAT.LAST_ERROR_CODE);
+      expect(hostFrames2 >= 20, 'scenario r (needle): frames must keep advancing', { hostFrames2 });
+      expect(quotaErrors2 >= 20, 'scenario r (needle): every frame must end in a quota error', { quotaErrors2 });
+      expect(code2 === ERR.QUOTA_INSTR, 'scenario r (needle): error code should be quota-instructions', { code2 });
+      expect(ms20b < 2000, 'scenario r (needle): contained by the F-term', { ms20b });
+      result.scenarios.r_plain_find_needle = {
+        probe: 'big:find(a^100000 b, 1, true) on a 4 MiB homogeneous subject',
+        quotaErrors: quotaErrors2, hostFrames: hostFrames2, ms20: ms20b,
+        msPerFrame: ms20b / 20, lastErrorCode: code2,
+      };
+    }
+
+    // ---- s. legitimate fidelity through the new wrappers: 0 errors ----
+    {
+      // Every wrapped function must behave exactly like stock on
+      // legitimate inputs (captures, dates, anchors, init offsets incl.
+      // negative, classes/sets/%b/%f/backrefs, gmatch iteration incl.
+      // the 5.4 init argument, every gsub replacement form, format
+      // widths, sorts incl. comparator, table ops, utf8, tonumber,
+      // rawequal, byte/pack family, method syntax == string.* — the
+      // string metatable's __index IS the wrapped table — stock error
+      // texts through pcall, and larger legitimate uses) while the
+      // default quota records zero errors.
+      //
+      // Split across three loads: each load's chunk run is ONE external
+      // invocation with its own 50 ms deadline, and the larger-uses
+      // fixtures below (a ~256 KiB scan, a ~64 KiB gsub/gmatch walk, a
+      // 4 MiB plain find) each fit comfortably alone but not together.
+      const smallScript = [
+        's_checks = 0',
+        's_failed = 0',
+        'local function chk(cond)',
+        '  if cond then s_checks = s_checks + 1 else s_failed = s_failed + 1 end',
+        'end',
+        // find/match captures (match returns the captures, not the whole match)
+        'chk(string.find("hello world", "o%s+") == 5)',
+        'local a, b, c = string.find("hello world", "(o%s+)")',
+        'chk(a == 5 and b == 6 and c == "o ")',
+        'chk(string.match("hello world", "(o%s+)") == "o ")',
+        'local y, m, d = string.match("2026-12-29", "(%d+)-(%d+)-(%d+)")',
+        'chk(y == "2026" and m == "12" and d == "29")',
+        // anchored
+        'chk(string.find("hello", "^hell") == 1)',
+        'chk(string.find("hello", "^ell") == nil)',
+        'chk(string.match("hello", "^h.") == "he")',
+        // init offsets incl. negative
+        'chk(string.find("hello world", "o", 6) == 8)',
+        'chk(string.find("hello world", "o", -5) == 8)',
+        'chk(string.find("hello world", "world", -5) == 7)',
+        'chk(string.find("hello world", "hello", -11) == 1)',
+        'chk(string.match("hello world", "%s", 5) == " ")',
+        // plain find
+        'chk(string.find("a.b", ".", 1, true) == 2)',
+        'chk(string.find("a.b", "xyz", 1, true) == nil)',
+        'chk(("abc"):find("b", 1, true) == 2)',
+        // classes / sets / %b / %f / backreference
+        'chk(string.match("  word  ", "%s%a+") == " word")',
+        'chk(string.match("foo123bar", "[%d]+") == "123")',
+        'chk(string.match("x=(y)", "%b()") == "(y)")',
+        'chk(string.match("[[x]]", "%f[%w]%w+") == "x")',
+        'chk(string.match("hellohello", "(%a+)%1") == "hello")',
+        // gmatch word iteration (+ the 5.4 init argument)
+        'do',
+        '  local n = 0',
+        '  for w in string.gmatch("the quick brown fox", "%a+") do n = n + 1 end',
+        '  chk(n == 4)',
+        '  local words = {}',
+        '  for w in string.gmatch("one two  three", "%a+") do words[#words + 1] = w end',
+        '  chk(#words == 3 and words[1] == "one" and words[3] == "three")',
+        '  local mids = {}',
+        '  for w in string.gmatch("a b c d", "%a+", 3) do mids[#mids + 1] = w end',
+        '  chk(#mids == 3 and mids[1] == "b" and mids[3] == "d")',
+        'end',
+        // gsub: string / function / table / %1 replacement, limit n
+        'do',
+        '  local gs1, gn1 = string.gsub("hello world", "o", "0")',
+        '  chk(gs1 == "hell0 w0rld" and gn1 == 2)',
+        '  chk(string.gsub("hello", "l", function(x) return x:upper() end) == "heLLo")',
+        '  chk(string.gsub("$x is $y", "%$(%w)", {x = "X", y = "Y"}) == "X is Y")',
+        '  chk(string.gsub("abc", "(b)", "[%1]") == "a[b]c")',
+        '  local gs3, gn3 = string.gsub("aaaa", "a", "b", 2)',
+        '  chk(gs3 == "bbaa" and gn3 == 2)',
+        '  chk(select(2, string.gsub("hello", "z", "x")) == 0)',
+        'end',
+        // format incl. width
+        'chk(string.format("%5d|", 42) == "   42|")',
+        'chk(string.format("%-5d|", 42) == "42   |")',
+        'chk(string.format("%05.1f", 3.14159) == "003.1")',
+        'chk(string.format("%x %X %o", 255, 255, 8) == "ff FF 10")',
+        'chk(string.format("%q", "hi") == \'"hi"\')',
+        'chk(string.format("%s=%d", "a", 1) == "a=1")',
+        'chk(string.format("%d%%", 50) == "50%")',
+        // sort: numbers / comparator / strings
+        'do',
+        '  local t = {3, 1, 2}',
+        '  table.sort(t)',
+        '  chk(t[1] == 1 and t[2] == 2 and t[3] == 3)',
+        '  table.sort(t, function(p, q) return p > q end)',
+        '  chk(t[1] == 3 and t[2] == 2 and t[3] == 1)',
+        '  local srt = {"b", "a", "c"}',
+        '  table.sort(srt)',
+        '  chk(srt[1] == "a" and srt[2] == "b" and srt[3] == "c")',
+        'end',
+        // move / insert / remove / concat / unpack
+        'do',
+        '  local t = {1, 2, 3, 4, 5}',
+        '  local t2 = table.move(t, 2, 4, 1)',
+        '  chk(t2 == t and t[1] == 2 and t[2] == 3 and t[3] == 4 and t[4] == 4 and t[5] == 5)',
+        '  local dst = {}',
+        '  table.move(t, 1, 3, 1, dst)',
+        '  chk(dst[1] == 2 and dst[3] == 4 and #dst == 3)',
+        '  local ti = {1, 2, 3}',
+        '  table.insert(ti, 4)',
+        '  chk(ti[4] == 4 and #ti == 4)',
+        '  table.insert(ti, 1, 0)',
+        '  chk(ti[1] == 0 and ti[2] == 1 and #ti == 5)',
+        '  chk(table.remove(ti) == 4 and #ti == 4)',
+        '  chk(table.remove(ti, 1) == 0 and ti[1] == 1)',
+        '  chk(table.concat({1, 2, 3}, "-") == "1-2-3")',
+        '  local u1, u2 = table.unpack({7, 8, 9})',
+        '  chk(u1 == 7 and u2 == 8)',
+        '  local v1, v2 = table.unpack({1, 2, 3, 4}, 2, 3)',
+        '  chk(v1 == 2 and v2 == 3)',
+        'end',
+        // utf8 len / codepoint / offset
+        'chk(utf8.len("héllo") == 5)',
+        'chk(utf8.len("abc") == 3)',
+        'chk(utf8.codepoint("é") == 233)',
+        'chk(utf8.codepoint("héllo", 2) == 233)',
+        'chk(utf8.codepoint("héllo", 1, -1) == 104)',
+        'chk(utf8.offset("héllo", 5) == 6)',
+        'chk(utf8.offset("héllo", -1) == 6)',
+        // tonumber / rawequal
+        'chk(tonumber("42") == 42)',
+        'chk(tonumber("ff", 16) == 255)',
+        'chk(tonumber("z", 36) == 35)',
+        'chk(tonumber("2.5") == 2.5)',
+        'chk(tonumber("10", 2) == 2)',
+        'chk(rawequal("a", "a") == true)',
+        'chk(rawequal("a", "b") == false)',
+        'chk(rawequal(1, 1.0) == true)',
+        'chk(rawequal({}, {}) == false)',
+        // string.byte / pack / unpack / packsize
+        'do',
+        '  chk(string.byte("ABC") == 65)',
+        '  chk(string.byte("ABC", 2) == 66)',
+        '  local b1, b2 = string.byte("ABC", 2, 3)',
+        '  chk(b1 == 66 and b2 == 67)',
+        '  chk(string.byte("ABC", -1) == 67)',
+        '  chk(string.packsize(">I4") == 4)',
+        '  local pk = string.pack(">I2>b", 258, 7)',
+        '  chk(#pk == 3 and pk == "\\1\\2\\7")',
+        '  local v1, v2 = string.unpack(">I2>b", "\\1\\2\\7")',
+        '  chk(v1 == 258 and v2 == 7)',
+        '  local v3, pos = string.unpack(">I2", "\\0\\1\\2\\3")',
+        '  chk(v3 == 1 and pos == 3)',
+        'end',
+        // method syntax equals string.* (the metatable's __index IS the
+        // wrapped table); an untouched field resolves identically too
+        'chk(("x").find == string.find)',
+        'chk(("x").match == string.match)',
+        'chk(("x").gmatch == string.gmatch)',
+        'chk(("x").gsub == string.gsub)',
+        'chk(("x").format == string.format)',
+        'chk(("x").byte == string.byte)',
+        'chk(("x").upper == string.upper)',
+        // invalid pattern / argument errors keep the stock text (the
+        // function name inside argument errors is '?', the documented
+        // divergence for wrapped originals)
+        'do',
+        '  local ok, e = pcall(string.find, "abc", "[a")',
+        '  chk(not ok and string.find(e, "malformed pattern", 1, true) ~= nil)',
+        '  local ok2, e2 = pcall(string.find, "abc", "a%")',
+        '  chk(not ok2 and string.find(e2, "malformed pattern", 1, true) ~= nil)',
+        '  local ok3, e3 = pcall(string.match, 123)',
+        '  chk(not ok3 and string.find(e3, "string expected, got no value", 1, true) ~= nil)',
+        '  local ok4, e4 = pcall(string.format)',
+        '  chk(not ok4 and string.find(e4, "string expected, got no value", 1, true) ~= nil)',
+        '  local ok6, e6 = pcall(table.insert, {1, 2}, 1, 2, 3)',
+        '  chk(not ok6 and string.find(e6, "wrong number of arguments to \'insert\'", 1, true) ~= nil)',
+        '  local ok7, e7 = pcall(table.sort, {3, 1, 2}, "notafunc")',
+        '  chk(not ok7 and string.find(e7, "function expected, got string", 1, true) ~= nil)',
+        '  local ok8, e8 = pcall(string.gsub, "abc", "b")',
+        '  chk(not ok8 and string.find(e8, "string/function/table expected, got no value", 1, true) ~= nil)',
+        'end',
+      ].join('\n');
+      // Larger uses, load 2: ~256 KiB pattern scans + ~64 KiB gsub/gmatch.
+      const mediumScript = [
+        'local function chk(cond)',
+        '  if cond then s_checks = s_checks + 1 else s_failed = s_failed + 1 end',
+        'end',
+        'do',
+        '  local text = string.rep("abc123def456 ", 20165)',
+        '  chk(#text == 262145)',
+        '  chk(string.find(text, "%d+d") == 4)',
+        '  chk(string.find(text, "%d+x") == nil)',
+        '  local t2 = string.rep("ab cd ", 10923)',
+        '  local g, cnt = string.gsub(t2, "%a+", "x")',
+        '  chk(cnt == 21846 and g == string.rep("x x ", 10923))',
+        '  local wn = 0',
+        '  for w in string.gmatch(t2, "%a+") do wn = wn + 1 end',
+        '  chk(wn == 21846)',
+        'end',
+      ].join('\n');
+      // Larger uses, load 3: a 4 MiB plain find (built at load, single call).
+      const bigScript = [
+        'local function chk(cond)',
+        '  if cond then s_checks = s_checks + 1 else s_failed = s_failed + 1 end',
+        'end',
+        'do',
+        '  local big = string.rep("a", 4 * 1024 * 1024) .. "b"',
+        '  chk(#big == 4194305)',
+        '  chk(string.find(big, "b", 1, true) == 4194305)',
+        '  chk(string.find(big, "a", 1, true) == 1)',
+        'end',
+        's_all_ok = (s_failed == 0) and 1 or 0',
+      ].join('\n');
+      const rc = restart(smallScript);
+      expect(rc === 0, 'scenario s (small): fidelity script should load', { rc });
+      expect(load(mediumScript) === 0, 'scenario s (medium): larger-uses script should load');
+      expect(load(bigScript) === 0, 'scenario s (big): 4 MiB plain-find script should load');
+      const checks = readGlobal('s_checks');
+      const failed = readGlobal('s_failed');
+      const allOk = readGlobal('s_all_ok');
+      expect(allOk === 1 && failed === 0,
+        'scenario s: every wrapped function must behave like stock on legitimate input',
+        { checks, failed });
+      expect(checks === 94, 'scenario s: all 94 checks must have run', { checks });
+      const errors = stat(STAT.ERROR_COUNT);
+      const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT);
+      expect(errors === 0 && quotaErrors === 0,
+        'scenario s: a healthy script must not trip any quota or error', { errors, quotaErrors });
+      result.scenarios.s_wrapper_fidelity = {
+        checks, failed, errorCount: errors, quotaErrorCount: quotaErrors,
+      };
+    }
+
+    // ---- t. other heavy-C containment at DEFAULT quota ----
+    {
+      // Four loops the allocator/count-hook never see; each must end in
+      // a quota error every frame with the host advancing, fast.
+      // Phase 1: table.sort on a pre-built 50k-element table of 85-byte
+      // strings (n log n comparisons x memcmp prefix work — the sampled
+      // length term pushes the estimate over the 5M budget up front).
+      // Fixture note: the reviewer's 200k reverse-sorted 7-char strings
+      // cannot be BUILT at load (200k string.format calls exceed the
+      // 50 ms per-invocation deadline of the load itself); 50k x 85
+      // satisfies the same charge model (n*log2(n) + n*log2(n)*L/16 =
+      // 800k + 4.25M > 5M) and builds in one cheap loop.
+      restartWith([
+        'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+        'local s = string.rep("x", 85)',
+        'big = {}',
+        'for i = 1, 50000 do big[i] = s end',
+        'callbacks:add("frame", function()',
+        '  while true do table.sort(big) end',
+        'end)',
+      ].join('\n'));
+      const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+      const ms20 = runFrames(20);
+      const hostFrames = readGlobal('host_frames');
+      const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+      const code = stat(STAT.LAST_ERROR_CODE);
+      expect(hostFrames >= 20, 'scenario t (sort): frames must keep advancing', { hostFrames });
+      expect(quotaErrors >= 20, 'scenario t (sort): every frame must end in a quota error', { quotaErrors });
+      expect(code === ERR.QUOTA_INSTR, 'scenario t (sort): error code should be quota-instructions', { code });
+      expect(ms20 < 2000, 'scenario t (sort): contained', { ms20 });
+      result.scenarios.t_sort_loop = {
+        probe: 'while true do table.sort(50k-element table of 85-byte strings) end',
+        fixtureNote: '200k reverse-sorted 7-char strings cannot be built within the 50 ms load deadline; 50k x 85B satisfies the same n*log2(n)*len charge model',
+        quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
+      };
+
+      // Phase 2: utf8.len loop on a 4 MiB string (subject charge; the
+      // deadline backs the charge up).
+      restartWith([
+        'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+        'big = string.rep("h", 4 * 1024 * 1024)',
+        'callbacks:add("frame", function()',
+        '  while true do utf8.len(big) end',
+        'end)',
+      ].join('\n'));
+      const quotaBefore2 = stat(STAT.QUOTA_ERROR_COUNT);
+      const ms20b = runFrames(20);
+      const hostFrames2 = readGlobal('host_frames');
+      const quotaErrors2 = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore2;
+      const code2 = stat(STAT.LAST_ERROR_CODE);
+      expect(hostFrames2 >= 20, 'scenario t (utf8): frames must keep advancing', { hostFrames2 });
+      expect(quotaErrors2 >= 20, 'scenario t (utf8): every frame must end in a quota error', { quotaErrors2 });
+      expect(code2 === ERR.QUOTA_INSTR, 'scenario t (utf8): error code should be quota-instructions', { code2 });
+      expect(ms20b < 2000, 'scenario t (utf8): contained', { ms20b });
+      result.scenarios.t_utf8_loop = {
+        probe: 'while true do utf8.len(4 MiB string) end',
+        quotaErrors: quotaErrors2, hostFrames: hostFrames2, ms20: ms20b,
+        msPerFrame: ms20b / 20, lastErrorCode: code2,
+      };
+
+      // Phase 3: a single string.format with a huge width per frame.
+      restartWith([
+        'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+        'callbacks:add("frame", function()',
+        '  return string.format("%100000000d", 1)',
+        'end)',
+      ].join('\n'));
+      const quotaBefore3 = stat(STAT.QUOTA_ERROR_COUNT);
+      const ms20c = runFrames(20);
+      const hostFrames3 = readGlobal('host_frames');
+      const quotaErrors3 = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore3;
+      const code3 = stat(STAT.LAST_ERROR_CODE);
+      expect(hostFrames3 >= 20, 'scenario t (format): frames must keep advancing', { hostFrames3 });
+      expect(quotaErrors3 >= 20, 'scenario t (format): every frame must end in a quota error', { quotaErrors3 });
+      expect(code3 === ERR.QUOTA_INSTR, 'scenario t (format): error code should be quota-instructions', { code3 });
+      expect(ms20c < 2000, 'scenario t (format): contained by the width charge', { ms20c });
+      result.scenarios.t_format_width = {
+        probe: 'string.format("%100000000d", 1)',
+        quotaErrors: quotaErrors3, hostFrames: hostFrames3, ms20: ms20c,
+        msPerFrame: ms20c / 20, lastErrorCode: code3,
+      };
+
+      // Phase 4: table.move loop on a large pre-built table.
+      restartWith([
+        'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+        'big = {}',
+        'for i = 1, 200000 do big[i] = i end',
+        'callbacks:add("frame", function()',
+        '  while true do table.move(big, 1, 200000, 2) end',
+        'end)',
+      ].join('\n'));
+      const quotaBefore4 = stat(STAT.QUOTA_ERROR_COUNT);
+      const ms20d = runFrames(20);
+      const hostFrames4 = readGlobal('host_frames');
+      const quotaErrors4 = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore4;
+      const code4 = stat(STAT.LAST_ERROR_CODE);
+      expect(hostFrames4 >= 20, 'scenario t (move): frames must keep advancing', { hostFrames4 });
+      expect(quotaErrors4 >= 20, 'scenario t (move): every frame must end in a quota error', { quotaErrors4 });
+      expect(code4 === ERR.QUOTA_INSTR, 'scenario t (move): error code should be quota-instructions', { code4 });
+      expect(ms20d < 2000, 'scenario t (move): contained', { ms20d });
+      result.scenarios.t_move_loop = {
+        probe: 'while true do table.move(big, 1, 200000, 2) end',
+        quotaErrors: quotaErrors4, hostFrames: hostFrames4, ms20: ms20d,
+        msPerFrame: ms20d / 20, lastErrorCode: code4,
+      };
+    }
+
+    result.asserts = 'all scenarios a-t passed';
     return result;
   } finally {
     if (watchdog) clearTimeout(watchdog);

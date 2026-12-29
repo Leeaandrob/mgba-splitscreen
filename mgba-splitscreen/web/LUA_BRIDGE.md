@@ -112,18 +112,90 @@ Every Lua engine context in this fork is bounded (engine side:
   the per-invocation counter and the batch aggregate — and denies the
   allocation (returning `NULL`; realloc contract) when the charge exhausts
   the budget. A denial surfaces as `LUA_ERRMEM`, which the engine re-labels
-  as a quota-instructions error. Frees are never charged and never denied.
-  Wrappers around `collectgarbage` (charges `memoryUsed/16` before
-  `'collect'`/`'step'` — a full GC traces the whole live heap),
-  `string.rep` (estimates the result size overflow-safely and charges
-  `bytes/16` **before** delegating, so the 4 MiB probe trips before any of
-  the work happens; the allocator charges the actual allocation again —
-  deliberate double accounting: the estimate covers the C work, the allocator
-  the allocation) and `table.concat` (deadline checkpoints; the allocator
-  charges its result buffer) do the same for work not proportional to new
-  allocations. Host-side setup — `luaL_openlibs`, the socket prelude, the
-  compile step of `lua_load`, coercion of host values, `lua_close` — runs at
-  invocation depth 0 and is never charged or denied.
+  as a quota-instructions error. Frees are never charged or never denied.
+  In addition, every known heavy-C entry point is wrapped: the wrapper
+  **pre-charges an estimate of the C work before delegating** to the stashed
+  original (charges capped at ~2× the limit; exhaustion raises the
+  `(work budget)` variant **before the work starts**), checks the deadline
+  before and after delegating, and delegates untouched for non-estimable
+  argument shapes so the original's own error text surfaces:
+  - `collectgarbage` (`'collect'`/`'step'`: live-heap-bytes/16 — a full GC
+    traces the whole live heap); `string.rep` (estimated result size/16;
+    the allocator charges the actual allocation again — deliberate double
+    accounting: the estimate covers the memset work, the allocator the
+    allocation).
+  - `string.find`/`string.match`/`string.gsub`/`string.gmatch` — the
+    **pattern charge model** (pattern matching is non-allocating backtracking
+    C work; the re-review probe `s:find('^a*a*…*c$')` on `'a'*48..'b'` ran
+    >15 s per call with the quota never firing, and a plain-find loop on a
+    4 MiB subject ran 871 ms per frame). Charge = base
+    `#subject_eff/16 + #pattern/16 + 1` (the effective subject starts at
+    the `init` offset, mirroring Lua's posrelat; gsub/gmatch use the whole
+    subject) plus a backtracking term computed by parsing the pattern into
+    items (literal/`.`/`%class`/`[set]` single-char matchers with optional
+    `* + - ?` quantifiers, `%bxy`, `%f[set]`, `%1`–`%9`, captures, `$`):
+    a segment analysis tracks, for every byte, the run of consecutive
+    quantified items that can all consume it; when the run's last
+    quantified item is followed by a mandatory item (the *failing suffix*),
+    the worst case is `binomial(R+E, E)` summed over every subject run `R`
+    of the segment's common bytes (many medium runs backtrack as surely as
+    one long run), with sequential dangerous segments multiplying each
+    other's terms (`a*a*cb*b*d` partitions both runs) — the partitions of
+    a run among its `E` backtracking choices (`E` = the quantified-item
+    count, +1 when every start position is tried — unanchored
+    find/match/gsub, always for gmatch — and +1 again when a backreference
+    multiplies the attempts).
+    Calibrated against native Lua: anchored `a*a*c` over an `'a'` run of
+    4000 makes ~`binomial(4002,2)` = 8M attempts (~45 ms native), so the
+    default 5M budget rejects `R > ~3162` before delegating; the
+    12-star probe (`R=48`) is astronomically over. Runs without a failing
+    suffix are linear (`R/16`); patterns with no quantified items are
+    charged the literal-scan shape (`F × min(#pattern,64)/16`, `F` =
+    subject bytes matching the first item); `%b` items get their own term
+    (`binomial(Rb+Eb, Eb)` over the longest run of open/close bytes —
+    unanchored `%b()` on `'(((…'` is O(n²)). Plain find (`find` with
+    `plain=true`) charges `#subject_eff/16 + #needle/16 + 1 +
+    F×min(#needle,64)/16` (`F` = candidate starts; the scan stops once
+    past the budget). Patterns longer than 16384 bytes are rejected with
+    a quota error while a limit is armed (documented cap). `gmatch`
+    charges only the base at creation and wraps the returned iterator in
+    a closure: the first call charges `4 +` the full term (it scans from
+    the start), later calls `4 +` the per-start term, and after the
+    iterator's first empty return only a token charge remains. Iterators
+    created while no limit is armed defer the analysis to their first
+    iteration under an armed limit (the wrapper reads the subject and
+    pattern back from the original closure's upvalues), closing the
+    `SetQuota(0)` → create iterator → re-enable sequence.
+    **This is a conservative worst-case estimate**: some legitimate calls
+    whose actual match would be fast are rejected (e.g. an unanchored
+    quantifier pattern over a long homogeneous run with a failing
+    suffix). Plain find, anchored patterns and short runs are the cheap
+    paths.
+  - `string.format`: `(format + string arguments)/16 +` the widest parsed
+    width/precision `/16` (a huge width like `'%100000000d'` is rejected
+    up front; Lua itself caps real widths at two digits, so some specs the
+    original would reject as invalid conversions are rejected by the
+    charge first); `string.byte`: range/4; `string.pack`:
+    format + string-argument bytes/16; `string.unpack`:
+    (format + subject)/16; `string.packsize`: format/16.
+  - `table.sort`: `n×ceil(log2(n+1))` comparisons plus
+    `n×ceil(log2(n+1))×min(sampledLength,256)/16` (default string
+    comparisons memcmp through common prefixes; elements 1, `n/2`, `n`
+    are sampled; a comparator function's own VM work is hook-counted on
+    top); `table.move`: element count; `table.insert`/`table.remove`:
+    shifted-element count; `table.unpack`: range/2; `table.concat`:
+    element count (the allocator already charges its result buffer).
+  - `utf8.len`/`codepoint`/`offset`: subject/16 (the utf8 table may be
+    absent — guarded); `tonumber` (string form): length/16; `rawequal`
+    (two strings): `min(len)/16`.
+  Replacing fields of the `string` table also covers method syntax
+  (`("x"):find(...)`) because the string metatable's `__index` IS that
+  same table (asserted by the proof). Wrappers are only installed for
+  fields that actually hold the stock function (a host may have removed a
+  library), so absent functions keep raising "attempt to call a nil
+  value" exactly like stock. Host-side setup — `luaL_openlibs`, the socket
+  prelude, the compile step of `lua_load`, coercion of host values,
+  `lua_close` — runs at invocation depth 0 and is never charged or denied.
 - **CPU (wall-clock deadline)** — every external invocation and every
   callback batch gets a deadline derived from the instruction limit:
   `clamp(instructionLimit/100000, 5, 50)` ms (200k → 5 ms, 5M → 50 ms; limit 0
@@ -189,11 +261,15 @@ instructions per external invocation and 32 MiB of Lua memory
 (`MGS_FAMILY_*`), re-applied on every `mgs_script_restart`. Justification:
 the measured baseline of one fresh context (openlibs + socket prelude + sandbox
 prelude + `emu` adapter) is ~38 KB of Lua-allocator memory, so 16 MiB is ~450x
-headroom; 5M VM instructions plus the 50 ms wall-clock deadline and the C-work
-charge is roughly two orders of magnitude beyond any sane per-frame script
-while cutting every runaway pattern measured to ≤ ~60 ms/frame. The engine
-default is finite rather than unlimited because this fork is a Family Mode
-product first; hosts can raise/remove limits via `mScriptEngineLuaSetQuota`
+headroom; 5M VM instructions plus the 50 ms wall-clock deadline and the
+allocator/wrapper work charges is roughly two orders of magnitude beyond any
+sane per-frame script. Coverage qualification: every runaway *measured* (VM
+spins, allocation storms, heavy-C loops, and the pattern shapes the estimator
+recognizes — see the q–t gate rows) is cut at ≤ ~52–60 ms/frame; a pathological
+shape the pre-charge estimator does not recognize remains bounded only by the
+deadline checkpoints (the residual above), not by a hard mid-call cut. The
+engine default is finite rather than unlimited because this fork is a Family
+Mode product first; hosts can raise/remove limits via `mScriptEngineLuaSetQuota`
 (upstream-only users can pass 0/0 to disable).
 
 ## Family Mode surface
@@ -255,7 +331,7 @@ After building, from the repository root:
 
 ```sh
 node mgba-splitscreen/web/proof/proof-node.mjs          # wave-2 regression
-node mgba-splitscreen/web/proof/quota-proof-node.mjs    # wave-3 quota proof (a-p)
+node mgba-splitscreen/web/proof/quota-proof-node.mjs    # wave-3 quota proof (a-t)
 ```
 
 Browser (Chromium headless via Playwright; reuse `proof-browser.mjs` with
@@ -339,6 +415,42 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
   function name inside an argument-error message is `'?'` (the original is
   called from a C wrapper), same class as the documented `coroutine.wrap`
   position-info divergence.
+- **q. pattern backtracking containment (FIX2, the re-review probe)** —
+  at the **default** quota, a pre-built 48×`'a'`+`'b'` subject and the
+  anchored 12-star pattern `^a*a*…*c$`: rotating frame callbacks run
+  `s:find(pat)` (the exact probe, method syntax), `string.match`,
+  `string.gsub`, a `gmatch` iterator's first call, and a `pcall`-wrapped
+  variant. 20 frames: one quota error per frame (the pre-charge rejects
+  `binomial(48+12,12)` ≈ 1.4e11 attempts before the matcher runs), host
+  frames advance 20/20, ~0.4 ms/frame (one uncontained call was >15 s).
+- **r. plain-find loops (FIX2)** — at the default quota: a loop of up to
+  100000 `big:find('b', 1, true)` calls on a pre-built 4 MiB subject
+  (the n_eff/16 base charge alone contains it: ~19 calls per 5M budget;
+  was 871 ms/frame), plus a long-needle phase — a single
+  `big:find(a^100000 b, 1, true)` per frame, rejected up front by the
+  F-term every frame, fast.
+- **s. new-wrapper fidelity (FIX2)** — 94 exact-result checks across
+  three loads (each load's chunk run is one 50 ms invocation): find/match
+  captures and dates, anchored patterns, init offsets incl. negative,
+  plain find, classes/sets/`%b`/`%f`/backreferences, gmatch word
+  iteration (incl. the 5.4 `init` argument), every gsub replacement form
+  (string/function/table/`%1`, limit `n`), format widths, sorts (numbers/
+  strings/comparator), move/insert/remove/concat/unpack, utf8
+  len/codepoint/offset, tonumber, rawequal, byte/pack/unpack/packsize,
+  method syntax `("x").find == string.find`, stock error texts through
+  `pcall`, and legitimate larger uses (find `%d+`/`%d+x` over ~256 KiB,
+  gsub/gmatch over ~64 KiB, a plain find at the end of a 4 MiB string).
+  Zero errors.
+- **t. other heavy-C containment (FIX2)** — at the default quota, four
+  loops: `table.sort` on a pre-built 50k-element table of 85-byte strings
+  (the reviewer's 200k reverse-sorted 7-char fixture cannot be built
+  inside the 50 ms load deadline — 200k `string.format` calls — so the
+  fixture was shrunk to the same charge model, noted in the result),
+  `utf8.len` on a 4 MiB string, a single `string.format('%100000000d', 1)`
+  per frame, and `table.move` on a 200k-element table. One quota error
+  per frame each, host advancing; the sort/format phases trip the
+  pre-charge instantly (~0.4 ms/frame), utf8/move are deadline-clamped
+  (~51–52 ms/frame).
 
 The wave-2 proof (`proof.mjs` family) continues to run unchanged as a
 regression gate.
@@ -405,6 +517,71 @@ entry escaped the protected call and aborted the module); an unbounded
 coroutine created while the quota was disabled — contained immediately after
 re-enabling (module alive).
 
+## FIX2 measured gate run (2026-12-29, same machine/toolchain: nobara-pc, emcc 7.0.5, node v25.4.0)
+
+This round covers the FIX2 re-review work (equivalent pattern-matching
+bypass): the pre-charging wrapper family (pattern/plain charge model with
+segment + binomial backtracking analysis, gmatch iterator charging,
+format/byte/pack/sort/move/insert/remove/unpack/concat/utf8/tonumber/
+rawequal charges) and the q–t proof extension. Implemented by the opencode
+agent (glm-5.3); the coordinator audited the full diff, applied fixes
+(gmatch iterator retry after a quota trip no longer downgrades its charge;
+the backtracking term sums over all subject runs and multiplies across
+sequential dangerous segments; candidate dedup keeps the strongest shape;
+`table.*` wrappers also estimate userdata-with-`__len` shapes), rebuilt and
+re-measured — the numbers below are the coordinator's final-build runs.
+
+**Build**: `bash mgba-splitscreen/web/build.sh` exit 0. Artifact sizes vs the
+wave-3 FIX gate: wasm **1,195,234 B** (+21,138 B, +1.80% over 1,174,096), js
+72,045 B, `libmgba.a` 1,876,614 B, `liblua.a` 327,062 B. The +21 KB is the
+pattern parser/segment analyzer (per-byte 256-bit charset tracking), the 20
+new wrappers, the gmatch iterator closure machinery and its lazy
+(re)analysis path.
+
+**Node quota proof** (`quota-proof-node.mjs`, scenarios a–t, 2 runs, both
+exit 0; run 1 / run 2):
+
+| Scenario | Measured |
+| --- | --- |
+| q | 12-star anchored probe + match/gsub/gmatch/pcall variants @ **default 5M**: **20 quota errors / 20 frames**, host **20/20**, **0.41 ms/frame** (run 2: 0.45) — every variant rejected before the matcher runs (one uncontained call was **>15 s**) |
+| r (loop) | 100000× plain find on 4 MiB @ default: 20 quota errors / 20 frames, host 20/20, **13.5 ms/frame** (run 2: 13.6; was **871 ms/frame**) |
+| r (needle) | single `find(a^100000 b, 1, true)` per frame: 20 quota errors / 20 frames, host 20/20, **1.56 ms/frame** (run 2: 1.55; F-term rejects up front) |
+| s | **94/94** fidelity checks across 3 loads (small / ~256 KiB scans + ~64 KiB gsub+gmatch / 4 MiB plain find), 0 errors, 0 quota errors |
+| t (sort) | `while true do table.sort(50k×85 B strings)` @ default: 20 quota errors / 20 frames, host 20/20, **0.39 ms/frame** (run 2: 0.42; pre-charge; fixture shrunk from 200k×7 B — see the note in the scenario) |
+| t (utf8) | `while true do utf8.len(4 MiB)`: 20 quota errors / 20 frames, host 20/20, **51.6 ms/frame** (run 2: 51.6) — deadline-clamped |
+| t (format) | single `string.format('%100000000d', 1)` per frame: 20 quota errors / 20 frames, host 20/20, **0.38 ms/frame** (run 2: 0.43; width charge rejects up front) |
+| t (move) | `while true do table.move(big, 1, 200000, 2)`: 20 quota errors / 20 frames, host 20/20, **51.4 ms/frame** (run 2: 51.3) — deadline-clamped |
+
+a–p all re-passed unchanged on the same build (same assertions, numbers
+within noise of the previous gate; `p` fidelity 1/1 across the board).
+Scenario s is split across three `mgs_script_load`s because each load's
+chunk run is one 50 ms invocation and the larger-uses fixtures (256 KiB
+pattern scans, 64 KiB gsub/gmatch, 4 MiB plain find) do not fit together
+under one deadline — noted in the scenario.
+
+**Chromium headless proof** (`proof-browser.mjs`, `PROOF_URL` → `quota.html`,
+headless shell r1260): exit 0, all scenarios a–t, counter 601, q 0.46
+ms/frame, r (loop) 13.7, r (needle) 1.53, s 94/94, t 0.43/54.5/0.43/51.7
+ms/frame; console carried only the expected lines (81).
+
+**Wave-2 regression** (`proof-node.mjs` on the FIX2 build): counter 0→601,
+`sandbox_ok=1`, `libs_ok=1`, baseline 230.3 ms / callback 231.7 ms for 600
+frames each — wrapper overhead within noise for the light per-frame path.
+
+**Edge probes beyond the proof** (node, same build): a **gmatch iterator
+created while the quota is disabled** (`set_quota(0)` → load creating
+`s:gmatch(a*…c)` over `'a'`*4000+`'b'`), then re-enabled at 5M and iterated
+in a loop — the first iteration **analyzes lazily** (the wrapper pulls the
+subject/pattern from the original closure's upvalues) and rejects the
+catastrophic shape up front: 20 frames in ~12 ms, one quota error per frame,
+host 20/20, `instr_last` 10,000,003 (the 2×-limit capped estimate). Without
+the lazy analysis this sequence would run the matcher unbounded inside one
+C call (no checkpoint reaches mid-matcher). A 32 KiB pattern at the default
+quota is rejected by the 16384-byte pattern cap, one quota error per frame.
+`table.sort` with a **comparator function** on a 200k-element table is
+contained at ~34 ms/frame with a quota error each frame (the comparator's
+own VM work is hook-counted on top of the charge).
+
 Compiled, tested, and validated above: everything in the table. **Compiled
 but only unit-exercised via the proof**: the Lua 5.1–5.3 branch of the
 `coroutine.wrap` wrapper (this fork pins Lua 5.4) and the `string.rep`
@@ -442,13 +619,28 @@ source comment at the adapted functions.
 ## Residual limits (honest list)
 
 - **CPU inside a single C function that neither allocates nor hits a
-  checkpoint is still not interruptible.** The work charge fires on
-  allocations, the deadline on allocations ≥ 64 KiB / big frees / wrapper
-  entry+exit / the count hook, so pathological pattern matching
-  (`string.find` backtracking) can still overrun per call. The next
-  allocation, wrapper call or hook firing trips the quota, and the batch
-  deadline bounds the whole frame — but a single long non-allocating C call
-  is not cut mid-call.
+  checkpoint is still not interruptible mid-call.** The deadline is checked
+  only at checkpoints — the count hook, allocator operations ≥ 64 KiB,
+  heavy-C wrapper entry/exit, and invocation/batch entry. The known heavy-C
+  entry points are now pre-charged, so the pathological pattern shapes the
+  estimator recognizes are rejected **before** the matcher runs. But a
+  single C call that neither allocates nor hits a checkpoint — a
+  long-string `==` comparison in the VM, `emu` C methods, C metamethods, or
+  a pattern shape the estimator underestimates — is not cut mid-call and
+  can overshoot the deadline and the frame. After it returns, the sticky
+  trip plus the batch aggregate fail-fast every subsequent callback of that
+  frame. The batch deadline therefore does **not** bound a whole frame
+  hard; it bounds the *sequence* of checkpointed operations.
+- **The pattern charge is a conservative worst-case estimate**: legitimate
+  calls whose actual match would be fast can be rejected (e.g. an
+  unanchored quantifier pattern with a failing suffix over a long
+  homogeneous run, a `string.format` width Lua would itself reject as a
+  >2-digit conversion, or a plain find whose needle start byte is
+  ubiquitous). Plain find, anchored patterns and short runs are the cheap
+  paths; scripts hitting a false rejection should restructure the pattern
+  (anchor it, narrow the first item's class) or raise the quota. The
+  estimator also analyzes at most 8 distinct segment-intersection shapes
+  per pattern and saturates beyond that (contrived patterns are rejected).
 - **The deadline is wall-clock approximate and device-dependent** (Emscripten
   `clock_gettime` over `performance.now`), and one C unit of work can
   overshoot it before the next checkpoint: the default-quota heavy-C probe
@@ -475,8 +667,11 @@ source comment at the adapted functions.
   *handler's* message (the marker may be transformed away); classification
   still uses the sticky flag, and `last_error_code` stays correct.
 - **Wrapper argument-error messages name the function `'?'`** instead of
-  `'rep'`/`'collectgarbage'` (the original is called from a C wrapper); the
-  error text and type are otherwise identical.
+  `'rep'`/`'collectgarbage'`/`'find'`/`'match'`/`'gsub'`/`'format'`/`'sort'`/
+  … (the original is called from a C wrapper); the error text and type are
+  otherwise identical, and error messages that are plain literals (not
+  `bad argument #n to …` forms, e.g. `"wrong number of arguments to
+  'insert'"` or the malformed-pattern errors) keep their exact stock text.
 - **`emu:runFrame()` recursion from a frame callback** fast-forwards the core
   (upstream `emu` API) and is now also bounded by the **batch aggregate and
   deadline** (the recursion joins the running batch): the wave-3 residual
