@@ -22,7 +22,7 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    Allocations made by the C runtime outside the Lua allocator
  *    (struct mScriptValue, mScriptString, adapter tables) are NOT counted.
  *
- *  - CPU: a LUA_MASKCOUNT hook (mSCRIPT_LUA_HOOK_INTERVAL instructions)
+ *  - CPU (VM): a LUA_MASKCOUNT hook (mSCRIPT_LUA_HOOK_INTERVAL instructions)
  *    approximates executed VM instructions. The budget is reset at every
  *    external (host-initiated) invocation and shared by nested invocations.
  *    When the budget is exhausted a sticky flag is set and a unique-marker
@@ -30,8 +30,52 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    replaces pcall/xpcall/coroutine.resume/coroutine.wrap with C wrappers
  *    that re-raise a quota error instead of letting script code catch it
  *    and loop, and installs the same count hook on every new coroutine
- *    thread. C functions run between VM instructions are not counted; a
- *    tight loop inside a single C function is bounded only by memory/heap.
+ *    thread.
+ *
+ *  - CPU (C work): the count hook only fires between VM instructions, so a
+ *    Lua loop driving heavy C library functions would never trip it. The
+ *    allocator therefore charges ceil(bytes/16) "instructions" for every
+ *    allocation/growth made inside an external invocation (invokeDepth>0)
+ *    and denies the allocation (returning NULL; the realloc contract keeps
+ *    the old block valid) when the charge exhausts the instruction budget.
+ *    Denials surface as LUA_ERRMEM, which the engine re-labels as a
+ *    quota-instructions error. Frees are never charged and never denied.
+ *    Wrappers around collectgarbage, string.rep and table.concat charge
+ *    for the C work of those functions up front (GC tracing is charged as
+ *    live-heap-bytes/16; string.rep estimates the result size before the
+ *    big allocation+memset) and check the wall-clock deadline. Host-side
+ *    setup (luaL_openlibs, the socket prelude, compile in lua_load,
+ *    coerce of host values, lua_close) runs at invokeDepth 0 and is never
+ *    charged or denied.
+ *
+ *  - CPU (wall-clock deadline): every external invocation and every
+ *    callback batch gets a deadline derived from the instruction limit:
+ *    clamp(instructionLimit/100000, 5, 50) milliseconds (200k -> 5 ms,
+ *    5M -> 50 ms; limit 0 disables the deadline). It is checked at the
+ *    entry of every external invocation, in the count hook, in the heavy-C
+ *    wrappers, and in the allocator on sizable operations (>= 64 KiB
+ *    growth and big frees). A deadline trip sets the same sticky
+ *    quota-exceeded flag as the instruction budget.
+ *
+ *  - Callback batch aggregate: all callbacks fired by one outermost
+ *    mScriptContextTriggerCallback (a "frame", "start", "keysRead", ...
+ *    event) share ONE aggregate instruction budget with the same total
+ *    ceiling as the per-invocation limit, plus one deadline anchored at
+ *    the start of the batch. The context layer marks batch boundaries
+ *    with mScriptEngineLuaBeginCallbackBatch/EndCallbackBatch. Once the
+ *    aggregate (or batch deadline) is exhausted, remaining callbacks of
+ *    that batch fail fast without executing and record one quota error
+ *    each; the next batch starts fresh. A nested trigger (e.g.
+ *    emu:runFrame() inside a frame callback) joins the running batch.
+ *    Invocations outside any batch (a load's chunk run) are bounded only
+ *    by the per-invocation budget.
+ *
+ *  - Hook always installed: the count hook is armed on the main thread and
+ *    on every coroutine thread regardless of the current limit, and
+ *    mScriptEngineLuaSetQuota() never removes it — with limit 0 the hook
+ *    and the allocator only count, they never trip. This closes the
+ *    SetQuota(0) -> create coroutine -> re-enable bypass (coroutines born
+ *    while the quota was disabled would otherwise run unhooked forever).
  *
  * Both limits are per engine context; 0 disables a limit. Defaults are
  * finite and generous (see the two macros below) so unmodified hosts get
@@ -64,11 +108,12 @@ enum mScriptLuaError {
 struct mScriptLuaStats {
 	uint64_t instructionLimit; /* 0 = unlimited */
 	uint64_t instructionLast;  /* approx. instructions in the last completed external invocation */
+	uint64_t aggregateInstructionLast; /* approx. instructions charged to the last completed callback batch */
 	size_t memoryLimit;        /* 0 = unlimited */
 	size_t memoryUsed;         /* bytes currently held by Lua-side allocations */
 	size_t memoryPeak;         /* high-water mark of memoryUsed */
 	size_t memoryDenied;       /* allocations rejected by the memory limit */
-	uint64_t errorCount;       /* errors surfaced at load/invoke boundaries */
+	uint64_t errorCount;       /* errors surfaced at load/invocation boundaries */
 	uint64_t quotaErrorCount;  /* external invocations/loads that ended in a quota error */
 	uint64_t suppressedLogs;   /* consecutive identical error logs suppressed */
 	int lastErrorCode;         /* enum mScriptLuaError of the last recorded error */
@@ -76,13 +121,20 @@ struct mScriptLuaStats {
 
 /* Configure the quota of a Lua engine context. Takes the mScriptEngineContext
  * obtained from the context's engine table (key "lua"); does not expose
- * lua_State. instructionLimit/memoryLimit 0 = unlimited. Changing limits
- * re-arms the count hook on the main thread; already-running coroutine
- * threads keep their hook (the limit value itself is re-read every firing). */
+ * lua_State. instructionLimit/memoryLimit 0 = unlimited. The count hook stays
+ * installed either way (with limit 0 it only counts); already-running
+ * coroutine threads keep their hook (the limit value is re-read every firing). */
 void mScriptEngineLuaSetQuota(struct mScriptEngineContext* context, uint64_t instructionLimit, size_t memoryLimit);
 
 /* Snapshot of quota and error statistics. */
 void mScriptEngineLuaGetStats(struct mScriptEngineContext* context, struct mScriptLuaStats* stats);
+
+/* Callback-batch accounting (the aggregate CPU cap). The context layer calls
+ * Begin at the outermost mScriptContextTriggerCallback and End when it
+ * completes; nested triggers join the running batch instead of starting a
+ * new one. No-op for non-Lua engine contexts. */
+void mScriptEngineLuaBeginCallbackBatch(struct mScriptEngineContext* context);
+void mScriptEngineLuaEndCallbackBatch(struct mScriptEngineContext* context);
 
 CXX_GUARD_END
 

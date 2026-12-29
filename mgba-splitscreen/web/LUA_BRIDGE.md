@@ -41,14 +41,14 @@ sizes for the output JS/WASM and both static libraries.
 | Export | Result |
 | --- | --- |
 | `mgs_script_init()` | `0` on success, idempotent; negative stage error. Applies Family Mode quota defaults (below) |
-| `mgs_script_load(ptr, len)` | `0` on success; negative error for unavailable context, invalid buffer, allocation, or Lua load/run failure; limit 1 MiB. Fires `"start"` once while attached |
+| `mgs_script_load(ptr, len)` | `0` on success; negative error for unavailable context, invalid buffer, allocation, or Lua load/run failure; limit 1 MiB. Natural `"start"` fire while attached (pending handlers only, below) |
 | `mgs_script_get_global_int(name, len)` | Numeric global converted to C `int`; `INT_MIN` means missing, wrong type, out of range, or unavailable |
-| `mgs_script_set_quota(instr, mem)` | `0` on success. Limits in `[0, INT_MAX]`; `0` disables a limit (explicit). Negative: `-1` not initialized, `-2` invalid value, `-3` no Lua engine |
+| `mgs_script_set_quota(instr, mem)` | `0` on success. Limits in `[0, INT_MAX]`; `0` disables a limit (explicit). Negative: `-1` not initialized, `-2` invalid value, `-3` no Lua engine. Never removes the count hook (below) |
 | `mgs_script_quota_stat(which)` | One statistic as `int`; `INT_MIN` = unavailable (selector table below) |
 | `mgs_script_copy_last_error(ptr, cap)` | Full message length in bytes (a return `>= cap` means truncation); `0` = no error recorded; negative = invalid/unavailable |
-| `mgs_script_detach_core()` | `0`; removes `emu`, stops core→script callbacks; idempotent |
-| `mgs_script_attach_core()` | `0`; attaches player 0's core and fires `"start"` once per attach transition; `-2` if no core |
-| `mgs_script_fire_start()` | `0`; fires `"start"` explicitly (host-driven wakeup) |
+| `mgs_script_detach_core()` | `0`; removes `emu`, stops core→script callbacks, and marks every `"start"` handler pending again (new attach epoch) |
+| `mgs_script_attach_core()` | `0`; attaches player 0's core and fires the natural `"start"` fire (pending handlers only); `-2` if no core |
+| `mgs_script_fire_start()` | `0`; fires **every** `"start"` handler regardless of pending state (host-driven wakeup) |
 | `mgs_script_restart(ptr, len)` | `0` on success; fresh context + load + `"start"` (semantics below). Load failure leaves a fresh empty context and returns the load error |
 | `mgs_script_quit()` | Detaches and frees the context; safe to repeat |
 
@@ -63,7 +63,7 @@ returned as a value.
 | `which` | Meaning |
 | --- | --- |
 | 0 | Instruction limit (0 = unlimited) |
-| 1 | Approx. instructions executed by the last completed external invocation |
+| 1 | Approx. instructions charged to the last completed external invocation (VM hook + allocator/wrapper work charges) |
 | 2 | Memory limit in bytes (0 = unlimited) |
 | 3 | Lua-allocator bytes currently in use |
 | 4 | Lua-allocator byte peak |
@@ -72,12 +72,14 @@ returned as a value.
 | 7 | External invocations/loads that ended in a quota error |
 | 8 | Last error code (table below) |
 | 9 | Consecutive identical error logs suppressed |
+| 10 | Approx. instructions charged to the last completed **callback batch** (the aggregate; 0 if no batch ran since the last reset) |
 
 Error codes (`mgs_script_quota_stat(8)` and the classification behind
 `mgs_script_copy_last_error`): `0` none, `1` instruction quota, `2` memory
 quota, `3` memory (real allocation failure), `4` runtime, `5` syntax. Quota
 errors carry the unique marker `MGS_QUOTA:` in the message (instruction:
-`MGS_QUOTA: instruction limit exceeded`; memory:
+`MGS_QUOTA: instruction limit exceeded`, with ` (time budget)`, ` (work
+budget)` or ` (callback batch exhausted)` variants; memory:
 `MGS_QUOTA: memory limit exceeded (<N> bytes)`). The last error message and
 code persist across successful invocations (they describe the *last* error,
 not the current state) until the next error or a `mgs_script_quit()`/
@@ -94,32 +96,91 @@ Every Lua engine context in this fork is bounded (engine side:
   the cap returns `NULL` (realloc contract: the old block stays valid) and
   Lua raises a memory error, which the engine records as a memory-quota error
   with the marker above. The accounting is overflow-safe.
-- **CPU** — a `LUA_MASKCOUNT` hook fires every 10,000 VM instructions
+- **CPU (VM)** — a `LUA_MASKCOUNT` hook fires every 10,000 VM instructions
   (`mSCRIPT_LUA_HOOK_INTERVAL`), approximating executed instructions. The
   budget is **per external invocation** (a frame callback, a load's chunk run,
   a `mgs_script_get_global_int`-style host call): it resets when the host
   enters Lua at nesting depth 0 and is shared by nested invocations (C
   functions calling back into Lua, e.g. thunks). On exhaustion a sticky flag
-  is set and the hook raises the marker error.
+  is set and the marker error is raised.
+- **CPU (C work charge)** — the count hook only fires between VM
+  instructions, so a Lua loop driving heavy C library functions would never
+  trip it (the wave-3 review probe: 300× `string.rep('x', 4 MiB)` +
+  `collectgarbage('collect')` ran ~7.7 s per frame with `quotaErrors=0` and
+  `instrLast=0`). Now the allocator charges `ceil(bytes/16)` "instructions"
+  for **every allocation/growth made inside an external invocation** — both
+  the per-invocation counter and the batch aggregate — and denies the
+  allocation (returning `NULL`; realloc contract) when the charge exhausts
+  the budget. A denial surfaces as `LUA_ERRMEM`, which the engine re-labels
+  as a quota-instructions error. Frees are never charged and never denied.
+  Wrappers around `collectgarbage` (charges `memoryUsed/16` before
+  `'collect'`/`'step'` — a full GC traces the whole live heap),
+  `string.rep` (estimates the result size overflow-safely and charges
+  `bytes/16` **before** delegating, so the 4 MiB probe trips before any of
+  the work happens; the allocator charges the actual allocation again —
+  deliberate double accounting: the estimate covers the C work, the allocator
+  the allocation) and `table.concat` (deadline checkpoints; the allocator
+  charges its result buffer) do the same for work not proportional to new
+  allocations. Host-side setup — `luaL_openlibs`, the socket prelude, the
+  compile step of `lua_load`, coercion of host values, `lua_close` — runs at
+  invocation depth 0 and is never charged or denied.
+- **CPU (wall-clock deadline)** — every external invocation and every
+  callback batch gets a deadline derived from the instruction limit:
+  `clamp(instructionLimit/100000, 5, 50)` ms (200k → 5 ms, 5M → 50 ms; limit 0
+  disables the deadline). An invocation's deadline never extends past its
+  batch's. It is checked at external-invocation entry, in the count hook, in
+  the wrappers, and in the allocator on sizable operations (growth ≥ 64 KiB
+  and frees of blocks ≥ 64 KiB). A trip sets the same sticky flag as the
+  instruction budget; the allocator denies the current allocation, so the
+  error usually surfaces as the `(work budget)` variant.
+- **Callback batch aggregate** — all callbacks fired by one outermost
+  `mScriptContextTriggerCallback` (a `frame`, `start`, `keysRead`, … event)
+  share **one** aggregate instruction budget with the same ceiling as the
+  per-invocation limit, plus one deadline anchored at the start of the batch.
+  A nested trigger (`emu:runFrame()` inside a frame callback) joins the
+  running batch instead of resetting it. Once the aggregate (or the batch
+  deadline) is exhausted, each remaining callback of that batch **fails fast
+  without executing** and records one quota error (message variant
+  `(callback batch exhausted)`); the next batch starts fresh. Invocations
+  outside any batch (a load's chunk run) are bounded only by the
+  per-invocation budget. Trade-off: a legitimate script with many heavy
+  callbacks in one frame is cut at the shared ceiling even if each individual
+  callback would fit its own budget — raise the quota for such scripts.
 - **Anti-bypass** — the engine replaces `pcall`, `xpcall`,
   `coroutine.resume` and `coroutine.wrap` with C wrappers installed right
   after `luaL_openlibs`, before any script (or the socket prelude) can run.
   They delegate to the stashed originals from the Lua registry, so
-  pass-through behavior is byte-identical when the quota has not tripped; when
-  the sticky quota flag is set, a caught error is re-raised, so a quota error
+  pass-through behavior is identical when the quota has not tripped; when the
+  sticky quota flag is set, a caught error is re-raised, so a quota error
   cannot be swallowed by `while true do pcall(spin) end`. `coroutine.create`
-  and `coroutine.wrap` install the same count hook on every new thread (hooks
-  are per-thread; Lua 5.4's `lua_newthread` also inherits them, the wrappers
-  make it explicit). The originals are reachable only from C; on this bridge
-  the `debug` library is cleared by the sandbox prelude, so scripts cannot
-  recover them.
-- **Errors** — every non-OK status out of `lua_pcall`/`lua_load` (runtime,
-  memory, GC-metamethod, syntax) is captured, classified, counted, cleaned
-  off the stack, and stored as `lastError`/`lastErrorCode`. Previously only
-  `LUA_ERRRUN` was handled and e.g. `LUA_ERRMEM` leaked the error object on
-  the stack and recorded nothing. Consecutive identical errors are logged
-  once (the counter still tracks each occurrence); that suppression is
-  observable via stat 9.
+  and `coroutine.wrap` install the same count hook on every new thread. The
+  originals are reachable only from C; on this bridge the `debug` library is
+  cleared by the sandbox prelude, so scripts cannot recover them.
+- **Hook always installed** — the count hook is armed on the main thread and
+  on every coroutine thread **regardless of the current limit**, and
+  `mgs_script_set_quota` never removes it. With limit 0 the hook, the
+  allocator charges and the aggregate only count — nothing trips. This closes
+  the `SetQuota(0)` → create coroutine → re-enable bypass: a thread born
+  while the quota was disabled would otherwise run unhooked forever.
+- **Sticky trip** — once the quota fires, the allocator denies all further
+  **growth** inside that invocation (frees and shrinks always pass) so heavy
+  C cannot keep working after the trip; the count hook re-raises the marker
+  error at the next VM instruction boundary. The quota error literals are
+  pinned string objects in the Lua registry (Lua does not deduplicate long
+  strings, so raising from a literal would allocate — and allocation is
+  denied after a trip).
+- **Errors** — every non-OK status out of the protected call around an
+  invocation or `lua_load` (runtime, memory, GC-metamethod, syntax) is
+  captured, classified, counted, cleaned off the stack, and stored as
+  `lastError`/`lastErrorCode`. Classification precedence: a memory-cap denial
+  wins over a CPU trip (more specific when both happened); a CPU trip wins
+  over the generic `LUA_ERRMEM` branch (the allocator denies growth to
+  enforce the work budget/deadline, and `LUA_ERRMEM` is Lua's only signal
+  for a failed allocation). Consecutive identical errors are logged once (the
+  counter still tracks each occurrence); that suppression is observable via
+  stat 9. Invocations run inside a single protected call (argument
+  translation included), so an allocation denial at any point of an
+  invocation is a recorded quota error, never an unprotected panic.
 
 **Defaults (decision).** The engine default is finite and generous: 5,000,000
 instructions per external invocation and 32 MiB of Lua memory
@@ -127,17 +188,13 @@ instructions per external invocation and 32 MiB of Lua memory
 `mgs_script_init` to the **Family Mode defaults: 5M instructions / 16 MiB**
 (`MGS_FAMILY_*`), re-applied on every `mgs_script_restart`. Justification:
 the measured baseline of one fresh context (openlibs + socket prelude + sandbox
-prelude + `emu` adapter) is ~37 KB of Lua-allocator memory, so 16 MiB is ~450x
-headroom; 5M VM instructions is roughly 50–100 ms of pure Lua, two orders of
-magnitude beyond any sane per-frame script, while still cutting a runaway loop
-to milliseconds (measured: a 200k-instruction spin is cut in ~1.5 ms per
-frame). The engine default is finite rather than unlimited because this fork
-is a Family Mode product first; the registered risk for desktop mGBA builds
-of the fork is (a) a pathological legitimate script (long brute-force search
-inside one callback) could hit 5M instructions — hosts can raise/remove it
-via `mScriptEngineLuaSetQuota`, and (b) the count hook adds a small VM
-overhead for every script even when the quota never trips. Both are accepted
-for this fork; upstream-only users can pass 0/0 to disable.
+prelude + `emu` adapter) is ~38 KB of Lua-allocator memory, so 16 MiB is ~450x
+headroom; 5M VM instructions plus the 50 ms wall-clock deadline and the C-work
+charge is roughly two orders of magnitude beyond any sane per-frame script
+while cutting every runaway pattern measured to ≤ ~60 ms/frame. The engine
+default is finite rather than unlimited because this fork is a Family Mode
+product first; hosts can raise/remove limits via `mScriptEngineLuaSetQuota`
+(upstream-only users can pass 0/0 to disable).
 
 ## Family Mode surface
 
@@ -152,34 +209,45 @@ not a complete isolation boundary (residuals below).
 
 ## Lifecycle: attach, detach, `"start"`, restart
 
-`"start"` fires exactly once per **event**, never per frame:
+`"start"` is delivered **exactly once per handler per attach epoch**:
 
-- every attach transition: the initial attach in `mgs_script_init`, the
-  reattach inside `mgs_load_rom` (player 0's core replacement), and each
-  `mgs_script_attach_core()` that actually transitions detached→attached
-  (idempotent repeats fire nothing);
-- every successful `mgs_script_load`/`mgs_script_restart` while attached
-  (fired after the load's chunk run, so handlers registered by that very
-  chunk receive it);
-- every explicit `mgs_script_fire_start()` call.
+- a `"start"` handler registered by a script is born **pending** for the
+  current attach epoch;
+- the natural fires — the initial attach in `mgs_script_init`, the reattach
+  inside `mgs_load_rom`, each `mgs_script_attach_core()` transition, and every
+  successful `mgs_script_load`/`mgs_script_restart` while attached — deliver
+  **only handlers still pending**, and mark each one delivered **before**
+  invoking it (exactly-once even if the handler errors). A second load
+  therefore fires only the handlers registered by that load (or still pending
+  from before) — it never re-fires delivered handlers, so repeated loads
+  cannot duplicate init/socket setup;
+- detaching (`mgs_script_detach_core`, the ROM swap in `mgs_load_rom`,
+  `mgs_script_quit`) marks every `"start"` handler pending again: the next
+  attach epoch re-delivers each one exactly once;
+- `mgs_script_fire_start()` is host-driven and fires **all** handlers
+  (delivered or not), marking pending ones delivered;
+- a handler registered during a `"start"` dispatch stays pending for the next
+  natural or explicit fire (no dispatch loop). A delivered one-shot skipped by
+  a natural fire is neither run nor removed.
 
 Consequence for the two script patterns: a deferred-init script
 (`if emu then init() else callbacks:add("start", init) end`) loaded while
 detached sees `emu == nil`, registers the handler, and wakes on the attach
 fire; the same script loaded while attached runs `init()` directly and
-registers no handler, so the load fire is a no-op for it ("harmless" by
-design). A script that registers a `"start"` handler unconditionally wakes on
-the load fire. While detached, core→script callbacks (`frame`, `keysRead`, …)
-do not fire at all — `emu` is removed from the context and the Lua global.
+registers no handler, so the load fire is a no-op for it. A script that
+registers a `"start"` handler unconditionally wakes on the load fire of the
+load that registered it — and only that one. While detached, core→script
+callbacks (`frame`, `keysRead`, …) do not fire at all — `emu` is removed from
+the context and the Lua global.
 
 `mgs_script_restart(ptr, len)` = `mgs_script_quit()` (detach + release the
 context; old globals, callbacks, error state and quota stats all dropped) +
 `mgs_script_init()` (the synthetic or real core is **preserved**; Family Mode
-quota defaults re-applied; attach fires `"start"`, which reaches no handlers
-because the context is empty) + `mgs_script_load` (fires `"start"` once on
-success). A load failure (e.g. syntax error) leaves a **fresh, empty**
-context — no old callbacks or globals survive — and returns the load error
-(`-4`); the next `mgs_script_restart` with a valid script recovers.
+quota defaults re-applied; the attach fire reaches no handlers because the
+context is empty) + `mgs_script_load` (natural fire on success). A load
+failure (e.g. syntax error) leaves a **fresh, empty** context — no old
+callbacks or globals survive — and returns the load error (`-4`); the next
+`mgs_script_restart` with a valid script recovers.
 
 ## Synthetic proofs
 
@@ -187,7 +255,7 @@ After building, from the repository root:
 
 ```sh
 node mgba-splitscreen/web/proof/proof-node.mjs          # wave-2 regression
-node mgba-splitscreen/web/proof/quota-proof-node.mjs    # wave-3 quota proof (a-i)
+node mgba-splitscreen/web/proof/quota-proof-node.mjs    # wave-3 quota proof (a-p)
 ```
 
 Browser (Chromium headless via Playwright; reuse `proof-browser.mjs` with
@@ -205,8 +273,12 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
 - **a. regression** — `synthetic.lua`: counter ≥ 600 per 600 frames,
   `sandbox_ok`, `libs_ok`, zero errors under default quota.
 - **b. instruction quota** — infinite loop in a frame callback with a 200k
-  budget: cut at exactly the limit (`instr_last` 200000), quota error each
-  frame, host frames keep advancing, bounded wall time.
+  budget: cut at the limit (`instr_last` 200003), quota error each frame,
+  host frames keep advancing, bounded wall time. Phase 2 registers the host
+  counter **first**: with the batch aggregate, callbacks dispatched after the
+  budget is exhausted are skipped for that frame, so the witness must run
+  before the spin (with two handlers the dispatch order is the registration
+  order) — a semantics-required adjustment of the wave-3 original.
 - **c. pcall bypass** — `while true do pcall(spin) end`, both as a chunk body
   (load fails fast, `-4`) and as a frame callback (contained each frame).
 - **d. coroutine bypass** — spin loops inside `coroutine.resume` and
@@ -225,93 +297,199 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
   dead, error propagation through `wrap`), all pass-through identical; a
   healthy script records zero errors; load-fire and explicit `fire_start`
   each run a `"start"` handler exactly once.
+- **j. heavy-C default quota (new, the review probe)** — a frame callback
+  running 300× `string.rep('x', 4 MiB)` + `collectgarbage('collect')` under
+  the **default** 5M/16 MiB quota: one quota error per frame, host frames
+  keep advancing, the C work is charged (`instr_last` ~1.8M–2.9M instead of
+  the bypass's 0), per-frame time clamped by the 50 ms deadline (~52–60 ms
+  measured vs ~7.7 s uncontained).
+- **k. heavy-C small budget + pcall (new)** — the same probe under a 200k
+  budget: the `string.rep` estimate (4 MiB/16 = 262144) trips **before** any
+  of the 4 MiB work happens (`instr_last` 262148, ~0.4 ms per contained
+  frame); a `pcall` wrapped around the loop cannot escape (re-raised, one
+  quota error per frame).
+- **l. aggregate cap (new)** — 50 spinning frame callbacks @200k: every frame
+  does real emulated work (per-frame core cycles > 0 via `mgs_get_stats`),
+  50 quota errors per frame (1 trip + 49 fail-fast), the batch aggregate
+  stays at the shared limit (+ one hook interval: 200003 ≤ 220000), and the
+  frame time is ~1.6–1.8 ms (60 ms/frame before the aggregate). The host
+  witness is the core's own stepping stats, not a "host counter registered
+  first" frame callback: the callback table dispatches in **bucket order**
+  (`id & (tableSize-1)`), not registration order, so with 50+ handlers ids
+  8/16/24/32 land in bucket 0 and iterate before an early-registered counter
+  — a separate, order-independent witness is the deterministic choice.
+- **m. aggregate invisible to legit sets (new)** — 50 light frame callbacks
+  incrementing a counter: all 500 runs over 10 frames execute, zero quota
+  errors, batch aggregate 0.
+- **n. start exactly-once (new)** — load1 registers A (A=1); load2 registers
+  B (A=1, B=1 — A is NOT re-fired); load3 registers nothing (unchanged);
+  detach+attach (A=2, B=2); explicit `fire_start` (A=3, B=3).
+- **o. SetQuota(0) coroutine bypass (new)** — with the quota disabled, a
+  coroutine that spins 400k iterations and yields is created and resumed
+  (bounded, no trips — limit 0 never trips); after re-enabling 200k, the
+  resume is contained (the hook was armed all along), and a main-thread spin
+  activated afterwards is contained every frame with the host advancing.
+- **p. wrapper fidelity (new)** — `string.rep` (separator, `n=0`, negative
+  `n`, length, number coercion `string.rep(123, 2) == "123123"`),
+  `collectgarbage('count')` (number > 0), `table.concat` (numbers with
+  separator, plain), and the original argument errors (missing `n`:
+  "number expected, got no value"; missing `s`: "string expected, got no
+  value"; `collectgarbage('bogus')`: "invalid option") — all identical
+  through the wrappers, zero errors recorded. Known cosmetic divergence: the
+  function name inside an argument-error message is `'?'` (the original is
+  called from a C wrapper), same class as the documented `coroutine.wrap`
+  position-info divergence.
 
 The wave-2 proof (`proof.mjs` family) continues to run unchanged as a
 regression gate.
 
 ## Measured gate run (2026-12-29, nobara-pc, emcc 7.0.5, node v25.4.0, Chromium headless shell r1260 via playwright-core 1.66.1)
 
-**Build**: `bash mgba-splitscreen/web/build.sh` exit 0 (default path: Lua 5.4.7
-tarball downloaded, SHA-256 verified, `liblua.a` built). Artifact sizes vs the
-wave-2 gate: wasm **1,168,673 B** (+2,943 B, +0.25% over 1,165,730), js
-72,045 B, `libmgba.a` 1,837,574 B, `liblua.a` 327,062 B. The +2.9 KB is the
-allocator/hook/wrapper machinery and the new exports.
+This round covers the review-fix work: allocator work charge + wall-clock
+deadline (finding 1), the callback-batch aggregate (finding 2), start
+exactly-once per handler/epoch + always-armed hook (finding 3), and the MIT
+attribution (finding 4).
+
+**Build**: `bash mgba-splitscreen/web/build.sh` exit 0. Artifact sizes vs the
+wave-3 gate: wasm **1,174,096 B** (+5,423 B, +0.46% over 1,168,673), js
+72,045 B, `libmgba.a` 1,846,742 B, `liblua.a` 327,062 B. The +5.4 KB is the
+allocator charge/deadline machinery, the three heavy-C wrappers, the batch
+aggregate, the pending-start snapshot, the permanent protected-invocation
+thunk and the pinned quota-error strings.
 
 **Node quota proof** (`quota-proof-node.mjs`, 2 runs, both exit 0, all
-scenarios a–i asserted; numbers from run 1, run 2 in parentheses where
-notable):
+scenarios a–p asserted; run 1 / run 2):
 
 | Scenario | Measured |
 | --- | --- |
-| defaults | instr 5,000,000; mem 16,777,216; fresh-context baseline `mem_used` **37,017 B** |
-| a | counter 0→**601** / 600 frames, 0 errors, 239 ms (run 2: 601) |
-| b | `instr_last` **200000** at a 200000 limit (run 2: 200000); 30 quota errors / 30 frames; 30 host frames; 45.1 ms / 30 frames (run 2: 43.6) |
-| c | chunk-body bypass: load `-4` in 26.3 ms (run 2: 26.0); frame variant: 20 quota errors / 20 frames, 27.7 ms |
-| d | 40 quota errors / 20 frames (both resume- and wrap-loop callbacks), 50.9 ms (run 2: 55.7) |
-| e | 1 MiB cap: peak **1,048,557 ≤ 1,048,576**, 59 denials, 20 quota errors / 20 frames, 131.5 ms (run 2: 135.7) |
-| f | 20 errors counted, **19 suppressed** logs, 7.9 ms / 20 frames |
-| g | detached: started 0, 0 frame callbacks; attach: started 1, 30 frames in 11.5 ms |
+| defaults | instr 5,000,000; mem 16,777,216; fresh-context baseline `mem_used` **38,002 B** |
+| a | counter 0→**601** / 600 frames, 0 errors, 239.4 ms (run 2: 240.6) |
+| b | `instr_last` **200003** at a 200000 limit; 30 quota errors / 30 frames; 30 host frames; 44.5 ms / 30 frames (run 2: 43.4) |
+| c | chunk-body bypass: load `-4` in 26.4 ms (run 2: 25.6); frame variant: 20 quota errors / 20 frames, 27.6 ms (run 2: 29.3) |
+| d | 40 quota errors / 20 frames (both resume- and wrap-loop callbacks), 29.8 ms (run 2: 30.2) |
+| e | 1 MiB cap: peak **1,048,561 ≤ 1,048,576**, 59 denials, 20 quota errors / 20 frames, 239.5 ms (run 2: 220.0) |
+| f | 20 errors counted, **19 suppressed** logs, 8.0 ms / 20 frames |
+| g | detached: started 0, 0 frame callbacks (11.3 ms); attach: started 1, 30 frames in 12.6 ms |
 | h | invalid restart `-4`, clean context (`INT_MIN` globals), valid restart recovers, counter 10/10 frames |
 | i | pcall 4/4, coroutine 4/4, wrap 1/1, status 1/1, 0 errors; load-fire 1, explicit fire 2 |
+| j | 4 MiB `string.rep` + `collectgarbage` × 300 @ **default 5M/16 MiB**: 20 quota errors / 20 frames, 20 host frames, `instr_last` **1,836,410** (run 2: 1,836,410), **60.2 ms/frame** (run 2: 52.9) — deadline-clamped at 50 ms + one C unit of overshoot, vs ~7.7 s/frame uncontained |
+| k | same probe @200k: `instr_last` **262148** (the estimate trips first), **0.40 ms/frame** (run 2: 0.41); `pcall` variant: 20 quota errors / 20 frames, 8.0 ms (run 2: 8.2) |
+| l | 50 spin callbacks @200k: **10/10 frames advanced** (core cycles 281,129/frame), **500 quota errors** (50/frame: 1 trip + 49 fail-fast), aggregate **200003 ≤ 220000**, **1.51 ms/frame** (run 2: 1.54; 60 ms/frame before the aggregate) |
+| m | 50 light callbacks: **500/500 runs**, 0 quota errors, batch aggregate **0** |
+| n | start exactly-once: load1 **A=1**; load2 **A=1,B=1**; load3 **A=1,B=1**; detach+attach **A=2,B=2**; explicit fire **A=3,B=3** |
+| o | quota 0: 3 frames, 0 quota errors, bounded spin; reactivated @200k: coroutine contained (**2** quota errors on the first frame — 1 trip + 1 fail-fast — then the dead coroutine is skipped), host **20/20**; main-thread spin after reactivation: **10 quota errors / 10 frames**, host 10/10 |
+| p | rep 1/1, cg 1/1, concat 1/1, rep-err 1/1, rep-err2 1/1, cg-err 1/1, 0 errors |
 
-**Chromium headless proof** (`proof-browser.mjs` with `PROOF_URL` →
-`quota.html`, playwright-core installed in a temp dir outside the repo):
-exit 0, same assertions and consistent numbers (counter 601; `instr_last`
-200000; peak 1,048,557; 19 suppressed; a-phase 268 ms). Console carried only
-the expected lines: one ROM-less-core notice, one log per distinct error
-message (the dedup visible in the log itself), and the wave-2 run's
-`GBA Memory: Out of bounds ROM Load8: 0x08000003`.
+**Chromium headless proof** (`proof-browser.mjs`, `PROOF_URL` → `quota.html`,
+playwright-core reused from a temp dir outside the repo): exit 0, same
+assertions and consistent numbers (counter 601, 260.5 ms a-phase;
+`instr_last` 200003; peak 1,048,561; 19 suppressed; j: 56.5 ms/frame,
+`instr_last` 2,886,375; k: 0.45 ms/frame; l: 1.68 ms/frame, 500 quota errors,
+aggregate 200003; m: 500/500; n and o exactly as node). Console carried only
+the expected lines (74): the ROM-less-core notice, and one log per distinct
+quota error message (the dedup visible in the log itself).
 
 **Wave-2 regression** (`proof-node.mjs` on the new build): counter 0→601,
-`sandbox_ok=1`, `libs_ok=1`, baseline 242.9 ms / callback 233.4 ms for 600
-frames each — unchanged within noise.
+`sandbox_ok=1`, `libs_ok=1`, baseline 234.3 ms / callback 231.7 ms for 600
+frames each — overhead within noise (the
+count hook and per-frame deadline add nothing measurable).
+
+**Edge probes beyond the proof** (node, same build): quota `0/0` — a 3M
+iteration loop completes (56–91 ms, 0 quota errors; unlimited is still
+unlimited); `string.rep` 100 MiB under a 1 MiB cap — contained in ~6 ms
+(work-budget trip before the memory cap, peak ~41 KB, host advanced 5/5); an
+**absurd budget of 1 instruction** — every invocation is denied/recorded as a
+quota error and the module stays alive (before this round's
+permanent-protected-thunk + registry-slot fixes, an allocation at invocation
+entry escaped the protected call and aborted the module); an unbounded
+coroutine created while the quota was disabled — contained immediately after
+re-enabling (module alive).
 
 Compiled, tested, and validated above: everything in the table. **Compiled
 but only unit-exercised via the proof**: the Lua 5.1–5.3 branch of the
-`coroutine.wrap` wrapper (this fork pins Lua 5.4; the legacy branch routes
-through the stashed original `resume` and its error messages may carry
-slightly different position info).
+`coroutine.wrap` wrapper (this fork pins Lua 5.4) and the `string.rep`
+estimate path for Lua < 5.3 (no `lua_isinteger` there, so the wrapper
+delegates and the allocator's charge alone bounds it).
+
+## Third-party attribution (MIT)
+
+The `coroutine.wrap` machinery in `src/script/engines/lua.c`
+(`_luaQuotaAuxresume`, `_luaQuotaAuxwrap`, `_luaQuotaCoWrap`) is adapted from
+Lua 5.4's `lcorolib.c` (`luaB_auxresume`, `luaB_auxwrap`, `cowrap`):
+
+> Copyright (C) 1994-2024 Lua.org, PUC-Rio.
+>
+> Permission is hereby granted, free of charge, to any person obtaining a
+> copy of this software and associated documentation files (the "Software"),
+> to deal in the Software without restriction, including without limitation
+> the rights to use, copy, modify, merge, publish, distribute, sublicense,
+> and/or sell copies of the Software, and to permit persons to whom the
+> Software is furnished to do so, subject to the following conditions: The
+> above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+> THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+> FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+> IN THE SOFTWARE.
+
+The full notice text ships in `build-lua/prefix/include/lua.h` and in the
+source comment at the adapted functions.
 
 ## Residual limits (honest list)
 
-- **CPU inside a single C function is not counted.** The count hook fires
-  between VM instructions only; a tight loop inside one C function (e.g. a
-  host method) is bounded by memory/heap, not by the instruction quota.
+- **CPU inside a single C function that neither allocates nor hits a
+  checkpoint is still not interruptible.** The work charge fires on
+  allocations, the deadline on allocations ≥ 64 KiB / big frees / wrapper
+  entry+exit / the count hook, so pathological pattern matching
+  (`string.find` backtracking) can still overrun per call. The next
+  allocation, wrapper call or hook firing trips the quota, and the batch
+  deadline bounds the whole frame — but a single long non-allocating C call
+  is not cut mid-call.
+- **The deadline is wall-clock approximate and device-dependent** (Emscripten
+  `clock_gettime` over `performance.now`), and one C unit of work can
+  overshoot it before the next checkpoint: the default-quota heavy-C probe
+  measures 52–60 ms per contained frame against the 50 ms clamp.
 - **C-runtime allocations are outside the memory cap.** `struct mScriptValue`,
   `mScriptString`, adapter tables and the like are malloc'd by the C runtime,
   not the Lua allocator; the cap covers Lua-side memory only (that is what
-  stat 3/4/5 measure).
-- **Instruction counting is approximate** (10k per hook firing, first firing
-  may come early/late); `instr_last` granularity is the hook interval.
+  stats 3/4/5 measure).
+- **Instruction counting is approximate** (10k per hook firing plus
+  bytes/16 work charges; `instr_last`/aggregate granularity is the hook
+  interval, and the count can be a few units over the limit at trip time).
+- **`string.rep` is charged twice** (result-size estimate in the wrapper +
+  actual allocation in the allocator). Deliberate: the estimate covers the
+  memset work and trips before the work starts; the allocator covers the
+  allocation itself. Conservative in the safe direction.
+- **The batch aggregate cuts legitimate many-callback frames.** 50 light
+  callbacks are free (measured aggregate 0), but 50 *heavy* callbacks share
+  one budget by design; hosts that need more per frame must raise the quota.
+  Once the aggregate is spent, remaining callbacks of that frame are skipped
+  (fail-fast quota error each) — dispatch is bucket order, not registration
+  order, so a light callback can be starved by spinning siblings in the same
+  frame; the core itself keeps advancing and the next frame starts fresh.
 - **Quota errors re-raised through `xpcall` message handlers** propagate the
   *handler's* message (the marker may be transformed away); classification
   still uses the sticky flag, and `last_error_code` stays correct.
-- **`mgs_script_set_quota` after coroutines exist**: already-created coroutine
-  threads keep their count hook (they re-read the limit every firing, so only
-  the tiny hook overhead remains if the limit is removed).
+- **Wrapper argument-error messages name the function `'?'`** instead of
+  `'rep'`/`'collectgarbage'` (the original is called from a C wrapper); the
+  error text and type are otherwise identical.
+- **`emu:runFrame()` recursion from a frame callback** fast-forwards the core
+  (upstream `emu` API) and is now also bounded by the **batch aggregate and
+  deadline** (the recursion joins the running batch): the wave-3 residual
+  "bounded only by Lua's C-stack limit (~201 deep)" no longer applies to
+  quota accounting — a recursion storm trips the aggregate like any other
+  CPU hog. It is not a memory-isolation boundary; hosts that care should
+  treat `emu` run/step methods as trusted-script surface.
 - **Desktop builds with the `debug` library**: the original `pcall`/
   `coroutine` functions remain reachable from the registry via
   `debug.getregistry`, so the anti-bypass wrappers are a Family Mode
   guarantee (web bridge, where `debug` is nil'd), not a desktop security
   boundary.
-- **`emu:runFrame()` recursion from a frame callback** fast-forwards the
-  core (upstream `emu` API) but is bounded: Lua's C-stack limit stops it at
-  depth ~201 with a `C stack overflow` runtime error, isolated per frame
-  (coordinator probe: 3 host frames, 597 nested callbacks, 221 ms, module
-  alive). It is not a quota bypass, but a script can advance emulated time
-  faster than the host loop; hosts that care should treat `emu` run/step
-  methods as trusted-script surface.
 - Not proven here: Safari/WebKit, a real ROM session, multiplayer/socket
   compat (future DataChannel-backed `socket`), and long-run GC behavior under
   sustained memory-quota pressure (the proof's 20-frame window shows the peak
   stays within the cap).
-
-Coordinator review probes (2026-12-29, independent of the proof above, same
-build, node): `xpcall` bypass loop contained (10 quota errors/10 frames);
-top-level infinite loop load cut in 3.7 ms (`-4`); `string.rep` 100 MiB under
-a 1 MiB cap contained (peak 38,608 B, memory-quota error); tight-cap load
-(baseline+4 KiB, 20k constants) fails cleanly with memory-quota error, no
-module abort; Lua self-recursion through `pcall` contained by the instruction
-quota; non-string error objects recorded and isolated; double attach fires
-nothing, restart re-applies Family defaults (5M/16 MiB); quota `0/0` disables
-both limits explicitly (3M-iteration loop completes).

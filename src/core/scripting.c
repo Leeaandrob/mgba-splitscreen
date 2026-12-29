@@ -1537,4 +1537,9 @@ void mScriptContextDetachCore(struct mScriptContext* context) {
 #endif
 
 	mScriptContextRemoveGlobal(context, "emu");
+
+	/* Detaching ends an attach epoch: every "start" handler goes back to
+	 * pending so the next attach (new core/ROM or explicit re-attach) fires
+	 * each one exactly once more (see mScriptContextResetPendingCallbacks). */
+	mScriptContextResetPendingCallbacks(context, "start");
 }

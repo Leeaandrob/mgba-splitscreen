@@ -163,21 +163,42 @@ static bool g_synthetic_core;
 #define MGS_STAT_QUOTA_ERROR_COUNT 7
 #define MGS_STAT_LAST_ERROR_CODE 8
 #define MGS_STAT_SUPPRESSED_LOGS 9
+#define MGS_STAT_AGGREGATE_INSTR_LAST 10
 
 static struct mScriptEngineContext* script_lua_engine(void) {
 	return HashTableLookup(&g_script_ctx.engines, "lua");
 }
 
-/* "start" lifecycle: the bridge fires the script "start" callback once on
- * every attach transition (initial attach in mgs_script_init, reattach in
- * mgs_load_rom, explicit mgs_script_attach_core) and once after every
- * successful mgs_script_load/mgs_script_restart while attached. Scripts
- * using the deferred-init pattern (if emu then init() else
- * callbacks:add("start", init) end) wake up on the attach fire; scripts
- * that unconditionally register a "start" handler wake on the load fire.
- * mgs_script_fire_start() fires it on demand. */
+/* "start" lifecycle (exactly once per handler per attach epoch):
+ *
+ * - A "start" handler registered by a script is born PENDING for the
+ *   current attach epoch. The natural fires — the initial attach in
+ *   mgs_script_init, the reattach inside mgs_load_rom, each
+ *   mgs_script_attach_core() transition, and every successful
+ *   mgs_script_load/mgs_script_restart while attached — deliver only
+ *   handlers still pending, and mark each one delivered BEFORE invoking it
+ *   (exactly-once even if the handler errors). A second load therefore
+ *   fires only the handlers registered by that load (or still pending from
+ *   before), never re-firing delivered ones — no duplicated init/socket
+ *   setup from repeated loads.
+ * - Detaching (mgs_script_detach_core, the load_rom swap, mgs_script_quit)
+ *   marks every "start" handler pending again: a reattach (new core/ROM)
+ *   re-delivers each one exactly once more.
+ * - mgs_script_fire_start() is host-driven and fires ALL handlers
+ *   (delivered or not), marking pending ones delivered. Deferred-init
+ *   scripts (if emu then init() else callbacks:add("start", init) end) wake
+ *   on the attach fire; unconditionally-registered handlers wake on the
+ *   load fire of the load that registered them.
+ * - While detached, core→script callbacks (frame, keysRead, ...) do not
+ *   fire at all. */
 static void script_fire_start(void) {
+	/* Natural fire: pending-only delivery for "start" (see above). */
 	mScriptContextTriggerCallback(&g_script_ctx, "start", NULL);
+}
+
+static void script_fire_start_all(void) {
+	/* Host-driven explicit fire: every "start" handler runs. */
+	mScriptContextFireAllCallbacks(&g_script_ctx, "start", NULL);
 }
 #endif
 
@@ -486,8 +507,9 @@ int mgs_load_rom(const uint8_t* rom, size_t len) {
 		if (i == 0 && g_script_ready) {
 			mScriptContextAttachCore(&g_script_ctx, p->core);
 			g_script_attached = true;
-			/* Reattach after a ROM swap is an attach transition: wake
-			 * deferred-init scripts once. */
+			/* Reattach after a ROM swap starts a new attach epoch (detach
+			 * above marked every "start" handler pending): natural fire
+			 * re-delivers each one exactly once. */
 			script_fire_start();
 		}
 #endif
@@ -577,9 +599,10 @@ int mgs_script_init(void) {
 	}
 	mScriptContextAttachCore(&g_script_ctx, p->core);
 	g_script_attached = true;
-	/* Initial attach transition: fire "start" once. Before any script is
-	 * loaded this reaches no handlers and is harmless; deferred-init
-	 * scripts loaded later rely on the attach/load fires above. */
+	/* Initial attach transition: natural "start" fire (pending-only; the
+	 * context is fresh, so no handlers exist yet and this is a no-op — it
+	 * exists for symmetry with reattach). Deferred-init scripts loaded
+	 * later wake on the attach/load fires above. */
 	script_fire_start();
 	return 0;
 #endif
@@ -599,10 +622,10 @@ int mgs_script_load(const uint8_t* ptr, size_t len) {
 	bool loaded = mScriptContextLoadVF(&g_script_ctx, "script.lua", vf);
 	vf->close(vf);
 	if (!loaded) return -4;
-	/* Fire "start" once per successful load while attached, so scripts
-	 * that register a "start" handler unconditionally wake up even though
-	 * they already saw `emu` (the deferred-init pattern that saw emu does
-	 * not register a handler, so this is a no-op for it). */
+	/* Natural "start" fire per successful load while attached: only handlers
+	 * still pending for this attach epoch run (a handler registered by this
+	 * load's chunk is pending and wakes now; handlers already delivered by
+	 * an earlier load or attach are NOT re-fired — exactly-once per epoch). */
 	if (g_script_attached) {
 		script_fire_start();
 	}
@@ -677,6 +700,9 @@ int mgs_script_quota_stat(int which) {
 	case MGS_STAT_SUPPRESSED_LOGS:
 		value = stats.suppressedLogs;
 		break;
+	case MGS_STAT_AGGREGATE_INSTR_LAST:
+		value = stats.aggregateInstructionLast;
+		break;
 	default:
 		return INT_MIN;
 	}
@@ -732,8 +758,10 @@ int mgs_script_detach_core(void) {
 }
 
 /* Attach the script context to player 0's core. An attach transition fires
- * the "start" callback once (waking deferred-init scripts). Idempotent: a
- * call while already attached does nothing and fires nothing. */
+ * the natural "start" fire: pending handlers (a fresh epoch after detach, or
+ * handlers registered while detached) are delivered once and marked
+ * delivered. Idempotent: a call while already attached does nothing and
+ * fires nothing. */
 EMSCRIPTEN_KEEPALIVE
 int mgs_script_attach_core(void) {
 #ifndef ENABLE_SCRIPTING
@@ -751,14 +779,16 @@ int mgs_script_attach_core(void) {
 #endif
 }
 
-/* Fire the "start" callback explicitly (host-driven wakeup). */
+/* Fire the "start" callback explicitly (host-driven wakeup): unlike the
+ * natural load/attach fires, this runs EVERY "start" handler regardless of
+ * pending state (pending ones are marked delivered). */
 EMSCRIPTEN_KEEPALIVE
 int mgs_script_fire_start(void) {
 #ifndef ENABLE_SCRIPTING
 	return -100;
 #else
 	if (!g_script_ready) return -1;
-	script_fire_start();
+	script_fire_start_all();
 	return 0;
 #endif
 }

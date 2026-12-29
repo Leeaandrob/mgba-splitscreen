@@ -20,6 +20,7 @@ const STAT = {
   QUOTA_ERROR_COUNT: 7,
   LAST_ERROR_CODE: 8,
   SUPPRESSED_LOGS: 9,
+  AGGREGATE_INSTR_LAST: 10,
 };
 
 // Mirrors enum mScriptLuaError (include/mgba/internal/script/lua.h).
@@ -185,9 +186,19 @@ export async function runQuotaProof(Module, syntheticSource) {
       expect(msg.text.includes('MGS_QUOTA') && msg.text.includes('instruction'),
         'scenario b: message should carry the MGS_QUOTA instruction marker', msg);
 
-      // Phase 2: add a host frame counter; the emulator must keep stepping.
-      expect(load('callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)') === 0,
-        'scenario b: host counter script should load');
+      // Phase 2: fresh context with a host frame counter registered FIRST,
+      // then the spin. New aggregate semantics (LUA_BRIDGE.md): the callbacks
+      // of one frame share a single instruction budget, and callbacks that
+      // come after it is exhausted are skipped for that frame — so the host
+      // witness must run before the budget is spent. With two handlers the
+      // dispatch order is the registration order.
+      restartWith([
+        'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+        'callbacks:add("frame", function()',
+        '  local i = 0',
+        '  while true do i = i + 1 end',
+        'end)',
+      ].join('\n'), { instr: SPIN_INSTR, mem: FAMILY.MEM });
       const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
       const ms30 = runFrames(30);
       const hostFrames = readGlobal('host_frames');
@@ -480,7 +491,324 @@ export async function runQuotaProof(Module, syntheticSource) {
       };
     }
 
-    result.asserts = 'all scenarios a-i passed';
+    // ---- j. heavy C loop (review probe): string.rep 4 MiB + collectgarbage × 300, default quota ----
+    {
+      // The exact finding-1 probe: 300 iterations of a 4 MiB string.rep plus a
+      // full collect, per frame. Before the fix this ran ~7.7 s per frame with
+      // quotaErrors=0 and instrLast=0 (the 10k count hook never fired — a Lua
+      // loop driving heavy C). Now the allocator/wrapper work charge contains
+      // it under the DEFAULT quota (5M instructions / 16 MiB).
+      restartWith([
+        'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+        'callbacks:add("frame", function()',
+        "  for i = 1, 300 do",
+        "    s = string.rep('x', 4 * 1024 * 1024)",
+        "    s = nil",
+        "    collectgarbage('collect')",
+        "  end",
+        'end)',
+      ].join('\n'));
+      const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+      const ms20 = runFrames(20);
+      const hostFrames = readGlobal('host_frames');
+      const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+      const code = stat(STAT.LAST_ERROR_CODE);
+      const instrLast = stat(STAT.INSTR_LAST);
+      const msg = copyLastError();
+      expect(hostFrames >= 20, 'scenario j: frames should keep advancing under the default quota', { hostFrames });
+      expect(quotaErrors >= 20, 'scenario j: every frame should end in a quota error', { quotaErrors });
+      expect(code === ERR.QUOTA_INSTR, 'scenario j: error code should be quota-instructions (C work charge)', { code });
+      expect(instrLast > 1000000,
+        'scenario j: the C work must be charged to the instruction budget (instrLast was 0 in the bypass)', { instrLast });
+      expect(msg.text.includes('MGS_QUOTA') && msg.text.includes('instruction'),
+        'scenario j: message should carry the MGS_QUOTA instruction marker', msg);
+      expect(ms20 < 5000, 'scenario j: contained (was ~7.7 s per frame uncontained)', { ms20 });
+      result.scenarios.j_heavy_c_default = {
+        probe: 'for 1..300: string.rep(x, 4 MiB); collectgarbage(collect)',
+        quotaErrors, hostFrames, instrLast, ms20, msPerFrame: ms20 / 20,
+        lastErrorCode: code, lastErrorMsg: msg.text,
+      };
+    }
+
+    // ---- k. heavy C loop with a small budget + pcall escape attempt ----
+    {
+      // Phase 1: same probe under a 200k budget. The string.rep estimate
+      // (4 MiB/16 = 262144 >= 200000) must trip before any of the 4 MiB work
+      // happens, so a contained frame is nearly free.
+      restartWith([
+        'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+        'callbacks:add("frame", function()',
+        "  for i = 1, 300 do",
+        "    s = string.rep('x', 4 * 1024 * 1024)",
+        "    s = nil",
+        "    collectgarbage('collect')",
+        "  end",
+        'end)',
+      ].join('\n'), { instr: SPIN_INSTR, mem: FAMILY.MEM });
+      const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+      const ms20 = runFrames(20);
+      const hostFrames = readGlobal('host_frames');
+      const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+      const instrLast = stat(STAT.INSTR_LAST);
+      expect(hostFrames >= 20, 'scenario k: frames should keep advancing', { hostFrames });
+      expect(quotaErrors >= 20, 'scenario k: every frame should end in a quota error', { quotaErrors });
+      expect(instrLast >= SPIN_INSTR && instrLast <= SPIN_INSTR + 100000,
+        'scenario k: the estimate charge should be visible in instrLast (~262k)', { instrLast });
+      expect(stat(STAT.LAST_ERROR_CODE) === ERR.QUOTA_INSTR,
+        'scenario k: error code should be quota-instructions');
+      expect(ms20 < 2000, 'scenario k: estimate-first containment should be very fast', { ms20 });
+      result.scenarios.k_heavy_c_budget = {
+        budget: SPIN_INSTR, quotaErrors, hostFrames, instrLast, ms20, msPerFrame: ms20 / 20,
+      };
+
+      // Phase 2: pcall around the heavy loop must not escape (the wrapper
+      // re-raises the sticky quota error out of pcall).
+      restartWith([
+        'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+        'callbacks:add("frame", function()',
+        "  pcall(function()",
+        "    for i = 1, 300 do",
+        "      s = string.rep('x', 4 * 1024 * 1024)",
+        "      s = nil",
+        "      collectgarbage('collect')",
+        "    end",
+        "  end)",
+        'end)',
+      ].join('\n'), { instr: SPIN_INSTR, mem: FAMILY.MEM });
+      const quotaBefore2 = stat(STAT.QUOTA_ERROR_COUNT);
+      const ms20b = runFrames(20);
+      const hostFrames2 = readGlobal('host_frames');
+      const quotaErrors2 = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore2;
+      const code2 = stat(STAT.LAST_ERROR_CODE);
+      expect(hostFrames2 >= 20, 'scenario k (pcall): frames should keep advancing', { hostFrames2 });
+      expect(quotaErrors2 >= 20, 'scenario k (pcall): every frame should still end in a quota error', { quotaErrors2 });
+      expect(code2 === ERR.QUOTA_INSTR, 'scenario k (pcall): error code should stay quota-instructions', { code2 });
+      expect(ms20b < 2000, 'scenario k (pcall): contained', { ms20b });
+      result.scenarios.k_heavy_c_pcall = {
+        quotaErrors: quotaErrors2, hostFrames: hostFrames2, ms20: ms20b, lastErrorCode: code2,
+      };
+    }
+
+    // ---- l. aggregate cap: 50 spinning frame callbacks under a 200k budget ----
+    {
+      // Finding 2: without the aggregate, 50 spinning callbacks at 200k each
+      // cost 60 ms per frame (50 separate budgets). With the batch aggregate
+      // one callback consumes the shared budget and the other 49 fail fast.
+      // Host advancement is witnessed per frame by the core's own stepping
+      // stats (mgs_get_stats cycles > 0 for every mgs_run_frame): the frame
+      // callback table dispatches in bucket order (id & (tableSize-1)), NOT
+      // registration order, so a "host counter registered first" frame
+      // callback would iterate after spins whose ids land in earlier buckets
+      // and be skipped by design once the budget is spent.
+      const spins = [];
+      for (let i = 0; i < 50; ++i) {
+        spins.push('callbacks:add("frame", function() local i = 0 while true do i = i + 1 end end)');
+      }
+      restartWith(spins.join('\n'), { instr: SPIN_INSTR, mem: FAMILY.MEM });
+      const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+      const statsPtr = Module._malloc(16);
+      if (!statsPtr) throw new Error('malloc failed for stats buffer');
+      let advancedFrames = 0;
+      let cyclesTotal = 0;
+      const t0 = performance.now();
+      try {
+        for (let i = 0; i < 10; ++i) {
+          call('mgs_run_frame', null);
+          call('mgs_get_stats', null, ['number'], [statsPtr]);
+          const cycles = Module.HEAP32[(statsPtr >> 2) + 3];
+          cyclesTotal += cycles > 0 ? cycles : 0;
+          if (cycles > 0) {
+            ++advancedFrames;
+          }
+        }
+      } finally {
+        Module._free(statsPtr);
+      }
+      const ms10 = performance.now() - t0;
+      const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+      const aggregateLast = stat(STAT.AGGREGATE_INSTR_LAST);
+      expect(advancedFrames === 10,
+        'scenario l: the emulator must do real work on every frame (per-frame cycles > 0)', { advancedFrames });
+      expect(quotaErrors >= 500,
+        'scenario l: all 50 callbacks of every frame end in quota errors (1 trip + 49 fail-fast)', { quotaErrors });
+      expect(aggregateLast >= SPIN_INSTR && aggregateLast <= SPIN_INSTR + 20000,
+        'scenario l: the batch aggregate must be bounded by the shared limit (+ one hook interval)',
+        { aggregateLast, limit: SPIN_INSTR });
+      expect(ms10 / 10 < 20,
+        'scenario l: per-frame time must stay in the milliseconds (60 ms/frame before the aggregate)', { ms10 });
+      result.scenarios.l_aggregate_cap = {
+        spinCallbacks: 50, budget: SPIN_INSTR, advancedFrames, cyclesTotal,
+        quotaErrors, aggregateInstructionLast: aggregateLast, ms10, msPerFrame: ms10 / 10,
+      };
+    }
+
+    // ---- m. aggregate is invisible to legitimate light callback sets ----
+    {
+      const cbs = [];
+      for (let i = 0; i < 50; ++i) {
+        cbs.push('callbacks:add("frame", function() light_total = (light_total or 0) + 1 end)');
+      }
+      restartWith(cbs.join('\n'), { instr: SPIN_INSTR, mem: FAMILY.MEM });
+      const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+      const ms10 = runFrames(10);
+      const lightTotal = readGlobal('light_total');
+      const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+      const aggregateLast = stat(STAT.AGGREGATE_INSTR_LAST);
+      expect(lightTotal === 500,
+        'scenario m: all 50 light callbacks must run on every frame (50 x 10)', { lightTotal });
+      expect(quotaErrors === 0, 'scenario m: a legitimate light set must not trip the aggregate', { quotaErrors });
+      expect(aggregateLast < SPIN_INSTR, 'scenario m: the aggregate stays far below the budget', { aggregateLast });
+      result.scenarios.m_aggregate_legit = {
+        lightCallbacks: 50, framesRun: 10, lightTotal, quotaErrors,
+        aggregateInstructionLast: aggregateLast, ms10,
+      };
+    }
+
+    // ---- n. "start" exactly once per handler per attach epoch ----
+    {
+      // Finding 3a: a second load used to re-fire the first load's "start"
+      // handlers (duplicated init/socket setup). Now handlers are born
+      // pending, natural fires (load/attach) deliver only pending ones, and
+      // detach re-arms everything for the next epoch.
+      expect(restart('callbacks:add("start", function() a_fired = (a_fired or 0) + 1 end)') === 0,
+        'scenario n: load1 (handler A) should succeed');
+      const a1 = readGlobal('a_fired');
+      expect(a1 === 1, 'scenario n: load1 fire delivers A exactly once', { a1 });
+      expect(load('callbacks:add("start", function() b_fired = (b_fired or 0) + 1 end)') === 0,
+        'scenario n: load2 (handler B) should succeed');
+      const a2 = readGlobal('a_fired');
+      const b2 = readGlobal('b_fired');
+      expect(a2 === 1 && b2 === 1,
+        'scenario n: load2 fires only pending B; delivered A must not re-fire', { a2, b2 });
+      expect(load('plain_marker = 1') === 0,
+        'scenario n: load3 (no new handler) should succeed');
+      const a3 = readGlobal('a_fired');
+      const b3 = readGlobal('b_fired');
+      expect(a3 === 1 && b3 === 1,
+        'scenario n: a load registering no handlers fires nothing', { a3, b3 });
+      expect(detach() === 0, 'scenario n: detach should succeed');
+      expect(attach() === 0, 'scenario n: attach should succeed');
+      const a4 = readGlobal('a_fired');
+      const b4 = readGlobal('b_fired');
+      expect(a4 === 2 && b4 === 2,
+        'scenario n: detach+attach starts a new epoch and re-delivers each handler once', { a4, b4 });
+      expect(fireStart() === 0, 'scenario n: explicit fire_start should succeed');
+      const a5 = readGlobal('a_fired');
+      const b5 = readGlobal('b_fired');
+      expect(a5 === 3 && b5 === 3,
+        'scenario n: explicit fire_start runs ALL handlers once more', { a5, b5 });
+      result.scenarios.n_start_exactly_once = {
+        afterLoad1: a1, afterLoad2: { a: a2, b: b2 }, afterLoad3: { a: a3, b: b3 },
+        afterDetachAttach: { a: a4, b: b4 }, afterExplicitFire: { a: a5, b: b5 },
+      };
+    }
+
+    // ---- o. SetQuota(0) coroutine bypass: hook stays armed, reactivation contains ----
+    {
+      // Finding 3b: a coroutine created while the quota was disabled used to
+      // run without any hook, so re-enabling the quota left it uncontained.
+      // Now the hook is always installed (limit 0 only disables tripping),
+      // so after reactivation the resume is cut and the host keeps stepping.
+      restartWith(['callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)'],
+        { instr: 0, mem: FAMILY.MEM });
+      expect(load([
+        'co = coroutine.create(function()',
+        '  while true do',
+        '    local i = 0',
+        '    while i < 400000 do i = i + 1 end',
+        '    coroutine.yield()',
+        '  end',
+        'end)',
+        'callbacks:add("frame", function()',
+        '  if coroutine.status(co) == "suspended" then coroutine.resume(co) end',
+        'end)',
+        'spin_after = false',
+        'callbacks:add("frame", function()',
+        '  if spin_after then local i = 0 while true do i = i + 1 end end',
+        'end)',
+      ].join('\n')) === 0, 'scenario o: coroutine script should load while the quota is disabled');
+      const quotaBefore0 = stat(STAT.QUOTA_ERROR_COUNT);
+      const ms0 = runFrames(3);
+      const hostAfter0 = readGlobal('host_frames');
+      expect(hostAfter0 >= 3, 'scenario o: the host advances while the quota is disabled', { hostAfter0 });
+      expect(stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore0 === 0,
+        'scenario o: quota 0 must not trip (bounded spin, no limit)');
+      // Reactivate with a 200k budget: the coroutine born under quota 0 must
+      // now be contained (first frame trips inside resume; the coroutine dies
+      // and later frames skip it).
+      expect(setQuota(SPIN_INSTR, FAMILY.MEM) === 0,
+        'scenario o: reactivating the quota should succeed');
+      const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+      const ms20 = runFrames(20);
+      const hostFrames20 = readGlobal('host_frames') - hostAfter0;
+      const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+      expect(quotaErrors >= 1,
+        'scenario o: the coroutine spin must be contained after reactivation', { quotaErrors });
+      expect(hostFrames20 >= 20, 'scenario o: the host keeps advancing after reactivation', { hostFrames20 });
+      // Main-thread spin after reactivation: contained every frame.
+      expect(load('spin_after = true') === 0,
+        'scenario o: spin activation script should load');
+      const quotaBefore2 = stat(STAT.QUOTA_ERROR_COUNT);
+      const ms10 = runFrames(10);
+      const quotaErrors2 = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore2;
+      const hostFrames10 = readGlobal('host_frames') - hostAfter0 - hostFrames20;
+      expect(quotaErrors2 >= 10,
+        'scenario o: main-thread spin after reactivation is contained each frame', { quotaErrors2 });
+      expect(hostFrames10 >= 10,
+        'scenario o: the host keeps advancing during contained spins', { hostFrames10 });
+      expect(stat(STAT.LAST_ERROR_CODE) === ERR.QUOTA_INSTR,
+        'scenario o: error code should be quota-instructions');
+      result.scenarios.o_quota0_reactivation = {
+        msUnderQuota0: ms0, hostFramesUnderQuota0: hostAfter0,
+        reactivatedBudget: SPIN_INSTR, coroutineQuotaErrors: quotaErrors,
+        hostFramesAfterReactivate: hostFrames20, ms20,
+        mainThreadQuotaErrors: quotaErrors2, hostFramesDuringSpin: hostFrames10, ms10,
+      };
+    }
+
+    // ---- p. wrapped-function fidelity: pass-through behavior is identical ----
+    {
+      // Number arguments coerce exactly as stock string.rep does; genuine
+      // argument errors keep their text (the function name in the message
+      // becomes '?' because the original is called from a C wrapper — same
+      // class of divergence already documented for coroutine.wrap).
+      const rc = restart([
+        'rep_ok = (string.rep("ab", 3, "-") == "ab-ab-ab"',
+        '  and string.rep("x", 0) == "" and string.rep("x", -2) == ""',
+        '  and #string.rep("z", 100) == 100',
+        '  and string.rep("x", 10, "ab") == "xabxabxabxabxabxabxabxabxabx"',
+        '  and string.rep(123, 2) == "123123") and 1 or 0',
+        'cg_ok = (type(collectgarbage("count")) == "number" and collectgarbage("count") > 0) and 1 or 0',
+        'concat_ok = (table.concat({1, 2, 3}, "-") == "1-2-3" and table.concat({"a", "b"}) == "ab") and 1 or 0',
+        'local okr, err = pcall(string.rep, "x")',
+        'rep_err_ok = (not okr and string.find(tostring(err), "number expected, got no value", 1, true) ~= nil) and 1 or 0',
+        'local okr2, err2 = pcall(string.rep)',
+        'rep_err2_ok = (not okr2 and string.find(tostring(err2), "string expected, got no value", 1, true) ~= nil) and 1 or 0',
+        'local okc, errc = pcall(collectgarbage, "bogus")',
+        'cg_err_ok = (not okc and string.find(tostring(errc), "invalid option", 1, true) ~= nil) and 1 or 0',
+        'fidelity_ok = (rep_ok == 1 and cg_ok == 1 and concat_ok == 1 and rep_err_ok == 1 and rep_err2_ok == 1 and cg_err_ok == 1) and 1 or 0',
+      ].join('\n'));
+      expect(rc === 0, 'scenario p: fidelity script should load', { rc });
+      const repOk = readGlobal('rep_ok');
+      const cgOk = readGlobal('cg_ok');
+      const concatOk = readGlobal('concat_ok');
+      const repErrOk = readGlobal('rep_err_ok');
+      const repErr2Ok = readGlobal('rep_err2_ok');
+      const cgErrOk = readGlobal('cg_err_ok');
+      const fidelityOk = readGlobal('fidelity_ok');
+      expect(fidelityOk === 1,
+        'scenario p: collectgarbage/string.rep/table.concat must behave identically through the wrappers',
+        { repOk, cgOk, concatOk, repErrOk, repErr2Ok, cgErrOk });
+      const errorCount = stat(STAT.ERROR_COUNT);
+      const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT);
+      expect(errorCount === 0 && quotaErrors === 0,
+        'scenario p: the fidelity checks themselves must not trip anything', { errorCount, quotaErrors });
+      result.scenarios.p_wrapper_fidelity = {
+        repOk, cgOk, concatOk, repErrOk, repErr2Ok, cgErrOk, errorCount, quotaErrors,
+      };
+    }
+
+    result.asserts = 'all scenarios a-p passed';
     return result;
   } finally {
     if (watchdog) clearTimeout(watchdog);
