@@ -452,7 +452,7 @@ static const char g_sandbox_prelude[] =
 
 /* Opt-in synchronous host socket bridge. The page owns transport lifetime. */
 #include <mgba/script/macros.h>
-struct mArcadeSocket { int32_t handle; int32_t kind; char error[64]; };
+struct mArcadeSocket { int32_t handle; int32_t kind; int32_t connected; char error[64]; };
 mSCRIPT_DECLARE_STRUCT(mArcadeSocket);
 EM_JS(int, mgs_host_sock_available, (), { try { return !!(Module.mgsSocketHost && typeof Module.mgsSocketHost.tcp === 'function'); } catch (_) { return 0; } });
 EM_JS(int, mgs_host_sock_bind, (const char* a, int n, int port), {
@@ -487,12 +487,15 @@ static void arcade_error(struct mArcadeSocket* s) {
 static struct mScriptValue* arcade_create(void) {
     struct mScriptValue* v = mScriptValueAlloc(mSCRIPT_TYPE_MS_S(mArcadeSocket));
     v->value.opaque = calloc(1, sizeof(struct mArcadeSocket));
+    if (!v->value.opaque) abort();
     v->flags = mSCRIPT_VALUE_FLAG_FREE_BUFFER;
     return v;
 }
 static void arcade_close(struct mArcadeSocket* s) {
     if (s->handle) { mgs_host_sock_close(s->handle,s->kind); s->handle=0; }
+    s->connected=0;
 }
+static int32_t arcade_valid(struct mArcadeSocket* s) { return s->handle != 0; }
 static int32_t arcade_open(struct mArcadeSocket* s, const char* addr, uint16_t port) {
     if (s->handle) { strcpy(s->error,"invalid state"); return -1; }
     s->handle=mgs_host_sock_bind(addr, addr ? strlen(addr) : 0, port); s->kind=1;
@@ -500,23 +503,40 @@ static int32_t arcade_open(struct mArcadeSocket* s, const char* addr, uint16_t p
 }
 static int32_t arcade_connect(struct mArcadeSocket* s, const char* addr, uint16_t port) {
     if (!addr) { strcpy(s->error, "invalid argument"); return -1; }
+    if (s->kind || s->connected) { strcpy(s->error, "invalid state"); return -1; }
     if (!s->handle) { s->handle=mgs_host_sock_tcp(); s->kind=0; }
-    if (!s->handle || mgs_host_sock_connect(s->handle,addr,strlen(addr),port)) { arcade_error(s); return -1; }
-    s->error[0]=0; return 0;
+    if (!s->handle) { arcade_error(s); return -1; }
+    if (mgs_host_sock_connect(s->handle,addr,strlen(addr),port)) {
+        arcade_error(s);
+        arcade_close(s);
+        return -1;
+    }
+    s->connected=1; s->error[0]=0; return 0;
 }
 static int32_t arcade_listen(struct mArcadeSocket* s, uint32_t backlog) {
     (void)backlog;
-    if (!s->handle || mgs_host_sock_listen(s->handle)) { arcade_error(s); return -1; }
+    if (!s->handle) { strcpy(s->error,"invalid state"); return -1; }
+    if (s->kind!=1) { strcpy(s->error,"invalid state"); return -1; }
+    if (mgs_host_sock_listen(s->handle)) { arcade_error(s); return -1; }
     s->error[0]=0; return 0;
 }
 static struct mScriptValue* arcade_accept(struct mArcadeSocket* s) {
     struct mScriptValue* v=arcade_create();
     struct mArcadeSocket* c=v->value.opaque;
-    c->handle=mgs_host_sock_accept(s->handle); c->kind=0;
-    if (!c->handle) { arcade_error(s); arcade_error(c); } else s->error[0]=0;
+    if (!s->handle) strcpy(s->error,"invalid state");
+    else if (s->kind!=1) strcpy(s->error,"invalid state");
+    else c->handle=mgs_host_sock_accept(s->handle);
+    c->kind=0;
+    if (c->handle) c->connected=1;
+    if (!c->handle) {
+        if (s->handle && s->kind==1) arcade_error(s);
+        strcpy(c->error,s->error);
+    } else s->error[0]=0;
     return v;
 }
 static int32_t arcade_send(struct mArcadeSocket* s, struct mScriptString* data) {
+    if (!s->handle) { strcpy(s->error,"invalid state"); return -1; }
+    if (s->kind || !s->connected) { strcpy(s->error,"invalid state"); return -1; }
     int n=mgs_host_sock_send(s->handle,(const uint8_t*)data->buffer,data->size);
     if (n<0) arcade_error(s); else s->error[0]=0; return n;
 }
@@ -524,12 +544,19 @@ static struct mScriptValue* arcade_recv(struct mArcadeSocket* s, uint32_t cap) {
     if (cap>65536) cap=65536;
     struct mScriptValue* v=mScriptStringCreateEmpty(cap);
     struct mScriptString* str=v->value.string;
-    int n=cap ? mgs_host_sock_receive(s->handle,(uint8_t*)str->buffer,cap) : -1;
-    if (n<=0) { str->size=0; arcade_error(s); } else { str->size=n; s->error[0]=0; }
+    int n=-1;
+    if (!s->handle) strcpy(s->error,"invalid state");
+    else if (s->kind || !s->connected) strcpy(s->error,"invalid state");
+    else if (cap) n=mgs_host_sock_receive(s->handle,(uint8_t*)str->buffer,cap);
+    if (n<=0) { str->size=0; if (s->handle && s->connected) arcade_error(s); }
+    else { str->size=n; s->error[0]=0; }
     return v;
 }
 static int32_t arcade_select(struct mArcadeSocket* s, int64_t timeout) {
     (void)timeout;
+    /* No handle yet (fresh tcp / failed connect awaiting retry): not ready, not an error. */
+    if (!s->handle) { s->error[0]=0; return 0; }
+    if (!s->kind && !s->connected) { strcpy(s->error,"invalid state"); return -1; }
     int n=mgs_host_sock_hasdata(s->handle,s->kind);
     if (n<0) arcade_error(s); else s->error[0]=0; return n;
 }
@@ -541,6 +568,7 @@ static struct mScriptValue* arcade_last_error(struct mArcadeSocket* s) {
 }
 mSCRIPT_BIND_FUNCTION(mArcadeSocketCreate_Binding, W(mArcadeSocket), arcade_create, 0);
 mSCRIPT_DECLARE_STRUCT_VOID_METHOD(mArcadeSocket, close, arcade_close, 0);
+mSCRIPT_DECLARE_STRUCT_METHOD(mArcadeSocket, S32, valid, arcade_valid, 0);
 mSCRIPT_DECLARE_STRUCT_METHOD(mArcadeSocket, W(mArcadeSocket), accept, arcade_accept, 0);
 mSCRIPT_DECLARE_STRUCT_METHOD(mArcadeSocket, S32, open, arcade_open, 2, CHARP, address, U16, port);
 mSCRIPT_DECLARE_STRUCT_METHOD(mArcadeSocket, S32, connect, arcade_connect, 2, CHARP, address, U16, port);
@@ -553,6 +581,7 @@ mSCRIPT_DEFINE_STRUCT(mArcadeSocket)
     mSCRIPT_DEFINE_INTERNAL
     mSCRIPT_DEFINE_STRUCT_DEINIT_NAMED(mArcadeSocket, close)
     mSCRIPT_DEFINE_STRUCT_METHOD(mArcadeSocket, close)
+    mSCRIPT_DEFINE_STRUCT_METHOD(mArcadeSocket, valid)
     mSCRIPT_DEFINE_STRUCT_METHOD(mArcadeSocket, accept)
     mSCRIPT_DEFINE_STRUCT_METHOD(mArcadeSocket, open)
     mSCRIPT_DEFINE_STRUCT_METHOD(mArcadeSocket, connect)
@@ -573,74 +602,99 @@ static const char g_socket_shim[] =
     "  local create = _arcade_socket.create\n"
     "  _arcade_socket = nil\n"
     "  _socket = nil\n"
-    "  local sockets = {}\n"
+    "  local sockets = setmetatable({}, {__mode='v'})\n"
+    "  local next_socket = 0\n"
     "  local function wrap(n, raw)\n"
     "    if n < 0 then return nil, raw:lastError() end\n"
     "    return n\n"
     "  end\n"
-    "  local function object(raw, kind)\n"
-    "    local s = {_s=raw, _kind=kind, _callbacks={}, _next=0, _closed=false}\n"
-    "    sockets[#sockets+1] = s\n"
+    "  local function object(raw)\n"
+    "    local s, callbacks, next_callback, closed = {}, {}, 0, false\n"
+    "    local was_ready, was_error = false, nil\n"
+    "    next_socket=next_socket+1\n"
+    "    local id=next_socket\n"
+    "    sockets[id]=s\n"
     "    function s:listen(backlog)\n"
-    "      local n,e=wrap(self._s:listen(backlog or 4),self._s)\n"
+    "      if closed then return nil,'closed' end\n"
+    "      local n,e=wrap(raw:listen(backlog or 4),raw)\n"
     "      if not n then return nil,e end\n"
     "      return true\n"
     "    end\n"
     "    function s:accept()\n"
-    "      local c=self._s:accept()\n"
-    "      if c:select(0) < 0 then return nil, self._s:lastError() end\n"
-    "      return object(c,0)\n"
+    "      if closed then return nil,'closed' end\n"
+    "      local c=raw:accept()\n"
+    "      if c:valid()==0 then local e=c:lastError(); c:close(); return nil,e end\n"
+    "      was_ready=false\n"
+    "      return object(c)\n"
     "    end\n"
     "    function s:connect(host, port)\n"
-    "      local n,e=wrap(self._s:connect(host,port),self._s)\n"
+    "      if closed then return nil,'closed' end\n"
+    "      local n,e=wrap(raw:connect(host,port),raw)\n"
     "      if not n then return nil,e end\n"
     "      return true\n"
     "    end\n"
     "    function s:send(data,i,j)\n"
+    "      if closed then return nil,'closed' end\n"
     "      if type(data) ~= 'string' then return nil,'invalid argument' end\n"
     "      local n=#data; i=i or 1; j=j or n\n"
     "      if i<0 then i=n+i+1 end\n"
     "      if j<0 then j=n+j+1 end\n"
     "      data=data:sub(i,j)\n"
-    "      return wrap(self._s:send(data),self._s)\n"
+    "      return wrap(raw:send(data),raw)\n"
     "    end\n"
     "    function s:receive(n)\n"
+    "      if closed then return nil,'closed' end\n"
     "      if type(n)~='number' or n<1 then return nil,'invalid argument' end\n"
-    "      local data=self._s:recv(n)\n"
-    "      if #data==0 then return nil,self._s:lastError() end\n"
+    "      local data=raw:recv(n)\n"
+    "      if #data==0 then return nil,raw:lastError() end\n"
+    "      was_ready=false\n"
     "      return data\n"
     "    end\n"
     "    function s:hasdata()\n"
-    "      local n,e=wrap(self._s:select(0),self._s)\n"
+    "      if closed then return nil,'closed' end\n"
+    "      local n,e=wrap(raw:select(0),raw)\n"
     "      if not n then return nil,e end\n"
     "      return n==1\n"
     "    end\n"
-    "    function s:close() self._closed=true; self._callbacks={}; self._s:close() end\n"
-    "    function s:add(event,callback)\n"
-    "      self._next=self._next+1\n"
-    "      self._callbacks[self._next]={event,callback}\n"
-    "      return self._next\n"
+    "    function s:close()\n"
+    "      if closed then return true end\n"
+    "      closed=true; sockets[id]=nil; callbacks={}\n"
+    "      raw:close(); raw=nil\n"
+    "      return true\n"
     "    end\n"
-    "    function s:remove(id) self._callbacks[id]=nil end\n"
+    "    function s:add(event,callback)\n"
+    "      if closed then return nil,'closed' end\n"
+    "      next_callback=next_callback+1\n"
+    "      callbacks[next_callback]={event,callback}\n"
+    "      return next_callback\n"
+    "    end\n"
+    "    function s:remove(id) if closed then return nil,'closed' end callbacks[id]=nil; return true end\n"
     "    function s:poll()\n"
-    "      if self._closed then return end\n"
+    "      if closed then return nil,'closed' end\n"
     "      local ready,err=self:hasdata()\n"
     "      local event=ready and 'received' or (err and err~='would block' and 'error')\n"
-    "      if event then\n"
-    "        for _,cb in pairs(self._callbacks) do\n"
+    "      local fire=(event=='received' and not was_ready) or (event=='error' and err~=was_error)\n"
+    "      was_ready=event=='received'; was_error=event=='error' and err or nil\n"
+    "      if fire then\n"
+    "        local snapshot={}\n"
+    "        for _,cb in pairs(callbacks) do snapshot[#snapshot+1]=cb end\n"
+    "        for _,cb in ipairs(snapshot) do\n"
+    "          if closed then break end\n"
     "          if cb[1]==event then pcall(cb[2],self,err) end\n"
     "        end\n"
     "      end\n"
+    "      return true\n"
     "    end\n"
     "    return s\n"
     "  end\n"
     "  socket={}\n"
-    "  function socket.tcp() return object(create(),0) end\n"
+    "  function socket._live() local n=0 for _ in pairs(sockets) do n=n+1 end return n end\n"
+    "  function socket.tcp() return object(create()) end\n"
     "  function socket.bind(addr,port)\n"
-    "    local s=object(create(),1)\n"
-    "    local n,e=wrap(s._s:open(addr or '',port),s._s)\n"
-    "    if not n then s:close(); return nil,e end\n"
-    "    return s\n"
+    "    local raw=create()\n"
+    "    local n,e=wrap(raw:open(addr or '',port),raw)\n"
+    "    if not n then raw:close(); return nil,e end\n"
+    "    return object(raw)\n"
     "  end\n"
     "  function socket.connect(host,port)\n"
     "    local s=socket.tcp()\n"
@@ -649,7 +703,11 @@ static const char g_socket_shim[] =
     "    return s\n"
     "  end\n"
     "  if callbacks and callbacks.add then\n"
-    "    callbacks:add('frame',function() for _,s in ipairs(sockets) do s:poll() end end)\n"
+    "    callbacks:add('frame',function()\n"
+    "      local snapshot={}\n"
+    "      for _,s in pairs(sockets) do snapshot[#snapshot+1]=s end\n"
+    "      for _,s in ipairs(snapshot) do s:poll() end\n"
+    "    end)\n"
     "  end\n"
     "end\n"
 ;
