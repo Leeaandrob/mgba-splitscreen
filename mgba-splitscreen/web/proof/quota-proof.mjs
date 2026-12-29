@@ -132,7 +132,23 @@
 // (later iterations scan a suffix of the priced starts); contained
 // in frames and at load across find/match/gsub/gmatch and the
 // blocker-gate variant, scaled fitting shapes pinned exact on both
-// budgets, and small-block/anchored/single-start fidelity exact).
+// budgets, and small-block/anchored/single-start fidelity exact),
+// plus the FIX12 sequential-%b width (ad: FIX11's audit claimed
+// disjoint sequential spans make one B per start the right
+// dimension, but disjointness bounds their SUM by the subject, not
+// by B — "a" .. ("%b()a" x500) .. "z" over ("a(c^1045)") x1000
+// charged 3,935,913 fitting the frame budget while each start
+// walked up to 500 sequential blocks, 271 ms/frame and 267 ms
+// gmatch first iteration; load-scaled 128-byte blocks x8000 with
+// 1000 items charged 41,744,569 fitting load, 734 ms. Every %b
+// width dimension now uses S = min(nEff, sum of Bi over %b items),
+// Bi the exact span of the item's pair, occurrences summed with
+// distinct pairs scanned once: starts floor F * S/16, segment
+// product wf = max(W, S) in firstTerm AND itTerm, bare floor S/16,
+// per-iteration balance floor max(Rb, S)/16; contained in frames,
+// at load and through gmatch incl. a segment variant, scaled
+// fitting shapes pinned exact on both budgets, and multi-%b
+// fidelity exact incl. the min(nEff, ...) cap passing side).
 // Synthetic scripts only, no ROM.
 //
 // Any failed assertion throws; the runner reports the error and exits nonzero.
@@ -4773,7 +4789,336 @@ export async function runQuotaProof(Module, syntheticSource) {
       }
     }
 
-    result.asserts = 'all scenarios a-ac passed';
+
+    // ---- ad. FIX12: sequential %b width S = min(nEff, sum Bi) ----
+    {
+      // The FIX12 re-review HOLD: starts x sum of sequential %b
+      // spans. FIX11's audit claimed sequential %b items' disjoint
+      // spans make one B per start the right dimension — disjoint
+      // bounds the SUM by the subject, not by the largest span.
+      // "a" .. ("%b()a" x500) .. "z" over ("a(c^1045)") x1000
+      // charged 3,935,913 total (literal F * W = 1000 x 2502 =
+      // 2,502,000; FIX11 floor F * B/16 = 65,437 at B = 1047, one
+      // block; base 65,657 + analysis 320,256 + scan 1,048,000),
+      // fitting the 5M frame budget, while each of the 1000 starts
+      // walked up to 500 sequential blocks: 271 ms/frame, 267 ms
+      // for a gmatch first iteration, measured pre-FIX12 on this
+      // machine (probe before the fix). Load-scaled (128-byte
+      // blocks x8000, 1000 items) charged 41,744,569 fitting the
+      // 50M load budget and burned 734 ms at load. FIX12 prices
+      // the sequential width S = min(nEff, sum over %b ITEMS of
+      // Bi), Bi the exact span of the item's pair (occurrences
+      // summed, distinct pairs scanned once — no new scans), in
+      // every width dimension: starts floor F * S/16, segment
+      // product wf = max(W, S) in firstTerm and itTerm, bare
+      // floor S/16, per-iteration balance floor max(Rb, S)/16.
+      // Probe: S = min(1,048,000, 500 x 1047) = 523,500, floor
+      // 1000 x 523,500/16 = 32,718,750, total 34,152,663 —
+      // rejected at the frame budget (the same shape fits the
+      // load budget at that total and burns ~279 ms, inside the
+      // 500 ms load deadline). Load shape: S = min(1,024,000,
+      // 1000 x 127) = 127,000, floor 8000 x 127,000/16 =
+      // 63,500,000, total 65,228,569 — rejected at load. The
+      // min(nEff, ...) cap is the disjointness bound itself (one
+      // attempt's successful spans are disjoint, a failing scan
+      // walks at most to the end), pinned on the passing side by
+      // ad5; S >= B with equality for one %b item, so ac5/ac6
+      // and every single-item charge are unchanged.
+
+      const adFrame = (label, setup) => {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          ...setup,
+          'ad_exact = 0',
+          'callbacks:add("frame", function()',
+          '  local v = (frame_n or 0) + 1',
+          '  frame_n = v',
+          '  local op = (v - 1) % 3',
+          '  if op == 0 then',
+          '    if big:find(pat) == nil then ad_exact = ad_exact + 1 end',
+          '  elseif op == 1 then',
+          '    if string.match(big, pat) == nil then ad_exact = ad_exact + 1 end',
+          '  else',
+          '    local g, n = string.gsub(big, pat, "x")',
+          '    if n == 0 and #g == #big then ad_exact = ad_exact + 1 end',
+          '  end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const out = {
+          hostFrames: readGlobal('host_frames'),
+          exact: readGlobal('ad_exact'),
+          quotaErrors: stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore,
+          errors: stat(STAT.ERROR_COUNT) - errBefore,
+          code: stat(STAT.LAST_ERROR_CODE),
+          ms20, msPerFrame: ms20 / 20,
+        };
+        expect(out.hostFrames >= 20, `scenario ${label}: frames must keep advancing`, out);
+        expect(ms20 < 1000, `scenario ${label}: inside the 50 ms/frame deadline`, out);
+        return out;
+      };
+      const adContained = (label, out) => {
+        expect(out.quotaErrors === 20,
+          `scenario ${label}: every frame must end in a quota error (20/20)`, out);
+        expect(out.errors === 20, `scenario ${label}: 20 quota errors / 20 frames`, out);
+        expect(out.code === ERR.QUOTA_INSTR,
+          `scenario ${label}: error code should be quota-instructions`, out);
+      };
+      const adFitting = (label, out) => {
+        expect(out.exact === 20,
+          `scenario ${label}: every scaled call must return the exact nil/0 result`, out);
+        expect(out.quotaErrors === 0 && out.errors === 0,
+          `scenario ${label}: a scaled-to-budget call must fit the frame budget AND deadline`, out);
+      };
+      const adLoads = (label, setup, contained, withGmatch) => {
+        const ops = [
+          ['find', contained ? 'return big:find(pat)'
+            : 'ad_ok = (big:find(pat) == nil) and 1 or 0'],
+          ['match', contained ? 'return string.match(big, pat)'
+            : 'ad_ok = (string.match(big, pat) == nil) and 1 or 0'],
+          ['gsub', contained ? 'local g, n = string.gsub(big, pat, "x") return g, n'
+            : 'local g, n = string.gsub(big, pat, "x") ad_ok = (n == 0 and #g == #big) and 1 or 0'],
+        ];
+        if (withGmatch) {
+          ops.push(['gmatch-first', contained ? 'local it = big:gmatch(pat) return it()'
+            : 'local it = big:gmatch(pat) ad_ok = (it() == nil) and 1 or 0']);
+        }
+        const loads = {};
+        for (const [op, tail] of ops) {
+          const t0 = performance.now();
+          const rc = restart([...setup, tail].join('\n'));
+          const loadMs = performance.now() - t0;
+          expect(loadMs < 500,
+            `scenario ${label} (${op}): inside the 500 ms load deadline`, { rc, loadMs });
+          if (contained) {
+            expect(rc === -4,
+              `scenario ${label} (${op}): the load must fail contained`, { rc, loadMs });
+            const code = stat(STAT.LAST_ERROR_CODE);
+            expect(code === ERR.QUOTA_INSTR,
+              `scenario ${label} (${op}): quota-instructions classification`, { code });
+            loads[op] = { loadRc: rc, loadMs, lastErrorCode: code };
+          } else {
+            const ok = readGlobal('ad_ok');
+            expect(rc === 0, `scenario ${label} (${op}): the scaled load must fit`, { rc, loadMs });
+            expect(ok === 1, `scenario ${label} (${op}): exact nil/0 result`, { ok });
+            loads[op] = { loadRc: rc, loadMs, exact: ok };
+          }
+        }
+        if (contained) {
+          const msg = copyLastError();
+          expect(msg.text.includes('MGS_QUOTA') && msg.text.includes('instruction'),
+            `scenario ${label}: the message must carry the MGS_QUOTA marker`, msg);
+          expect(load('ad_after = 5') === 0,
+            `scenario ${label}: a good load must succeed right after (host alive)`);
+          expect(readGlobal('ad_after') === 5,
+            `scenario ${label}: the good load must have actually run`);
+        }
+        return loads;
+      };
+
+      // ad1: the HOLD shape, frame containment (was 271 ms/frame
+      // at a fitting 3,935,913 charge; rejection pre-delegation).
+      {
+        const out = adFrame('ad1', [
+          'big = string.rep("a(" .. string.rep("c", 1045) .. ")", 1000)',
+          'pat = "a" .. string.rep("%b()a", 500) .. "z"',
+        ]);
+        adContained('ad1', out);
+        result.scenarios.ad1_sequential_frame = {
+          probe: 'rotate find/match/gsub of "a"..("%b()a" x500).."z" over ("a(c^1045)") x1000, DEFAULT quota (was 271 ms/frame)',
+          charge: 'F = 1000; S = min(1048000, 500 x 1047) = 523500; floor 1000 x 523500/16 = 32718750; total 34152663 > 5M (old total 3935913 fit: literal 2502000, F*B/16 65437)',
+          ...out,
+        };
+      }
+
+      // ad2: load containment on the load-scaled shape,
+      // find/match/gsub/gmatch-first (was 734 ms at load under a
+      // fitting 41,744,569 charge).
+      {
+        const loads = adLoads('ad2', [
+          'local big = string.rep("a(" .. string.rep("c", 125) .. ")", 8000)',
+          'local pat = "a" .. string.rep("%b()a", 1000) .. "z"',
+        ], true, true);
+        result.scenarios.ad2_sequential_load = {
+          probe: 'top-level find/match/gsub/gmatch-first of "a"..("%b()a" x1000).."z" over ("a(c^125)") x8000 (load 50M/500 ms, was 734 ms)',
+          charge: 'F = 8000; S = min(1024000, 1000 x 127) = 127000; floor 8000 x 127000/16 = 63500000; total 65228569 > 50M (old total 41744569 fit)',
+          loads,
+        };
+      }
+
+      // ad3: gmatch audit — first-iteration frame containment of
+      // the HOLD shape (was 267 ms; the floor lands in c1), plus
+      // the segment variant at load: a*a* before the sequential
+      // items carries wf = max(W, S) in the segment product of
+      // BOTH firstTerm and itTerm (c2), contained pre-delegation.
+      {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'big = string.rep("a(" .. string.rep("c", 1045) .. ")", 1000)',
+          'pat = "a" .. string.rep("%b()a", 500) .. "z"',
+          'callbacks:add("frame", function() local it = big:gmatch(pat) local v = it() end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const out = {
+          hostFrames: readGlobal('host_frames'),
+          quotaErrors: stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore,
+          errors: stat(STAT.ERROR_COUNT) - errBefore,
+          code: stat(STAT.LAST_ERROR_CODE),
+          ms20, msPerFrame: ms20 / 20,
+        };
+        expect(out.hostFrames >= 20, 'scenario ad3: frames must keep advancing', out);
+        expect(ms20 < 1000, 'scenario ad3: inside the 50 ms/frame deadline', out);
+        expect(out.quotaErrors === 20 && out.errors === 20,
+          'scenario ad3: every gmatch first iteration must end in a quota error (20/20)', out);
+        expect(out.code === ERR.QUOTA_INSTR,
+          'scenario ad3: error code should be quota-instructions', out);
+        result.scenarios.ad3_gmatch_frame = {
+          probe: 'gmatch "a"..("%b()a" x500).."z" over ("a(c^1045)") x1000, first iteration per frame, DEFAULT quota (was 267 ms)',
+          charge: 'c1 floor 32718750 > 5M; itTerm/c2 carries wf = max(W, S) product factor and max(Rb, S)/16 balance floor',
+          ...out,
+        };
+        const loads = adLoads('ad3-seg', [
+          'local big = string.rep("a(" .. string.rep("c", 1045) .. ")", 1000)',
+          'local pat = "a*a*" .. string.rep("%b()a", 500) .. "z"',
+        ], true, true);
+        result.scenarios.ad3_segment_load = {
+          probe: 'top-level find/match/gsub/gmatch-first of "a*a*"..("%b()a" x500).."z" over ("a(c^1045)") x1000 (load 50M/500 ms)',
+          charge: 'segment product wf = max(W=2505, S=523500); firstTerm saturates, itTerm = 3 x 523500; contained pre-delegation',
+          loads,
+        };
+      }
+
+      // ad4: scaled FITTING, frame + load (calibration pin for
+      // F * S/16: the floor dominates the charge and the matcher
+      // really walks the sequential blocks at every start, so
+      // zero quota errors is the deadline proof via the forced
+      // post-delegation clock read; sized to ~46% / ~53% of each
+      // budget so the real sequential-walk work keeps deadline
+      // margin under machine load, like ac4).
+      {
+        const out = adFrame('ad4', [
+          'big = string.rep("a(" .. string.rep("c", 1045) .. ")", 250)',
+          'pat = "a" .. string.rep("%b()a", 120) .. "z"',
+        ]);
+        adFitting('ad4', out);
+        result.scenarios.ad4_sequential_scaled_frame = {
+          probe: 'rotate find/match/gsub of "a"..("%b()a" x120).."z" over ("a(c^1045)") x250, DEFAULT quota',
+          charge: 'F = 250; S = min(262000, 120 x 1047) = 125640; floor 250 x 125640/16 = 1963125; total 2318594 of 5M (base 16413 + analysis 77056 + scan 262000 + floor)',
+          ...out,
+        };
+        const loads = adLoads('ad4', [
+          'local big = string.rep("a(" .. string.rep("c", 253) .. ")", 3500)',
+          'local pat = "a" .. string.rep("%b()a", 450) .. "z"',
+        ], false, false);
+        result.scenarios.ad4_sequential_scaled_load = {
+          probe: 'top-level find/match/gsub of "a"..("%b()a" x450).."z" over ("a(c^253)") x3500 (load 50M/500 ms)',
+          charge: 'F = 3500; S = min(896000, 450 x 255) = 114750; floor 3500 x 114750/16 = 25101562; total 26341959 of 50M',
+          loads,
+        };
+      }
+
+      // ad5: legitimate multi-%b fidelity (frame callback, exact
+      // results, zero errors) — sequential match/fail, multiple
+      // pairs, nested sequential, capture-%b backreference,
+      // open==close sequential, segment+sequential, the
+      // min(nEff, sum Bi) cap passing side (300 items over a
+      // 106-byte subject: uncapped sum 12600 would reject via
+      // the segment product, S = 106 passes exact nil), gmatch
+      // multi-%b small blocks at scale, >8 pairs sequential on
+      // the fallback bound. ac5/ac6 fixtures run unchanged in
+      // this suite (single-%b charges are exactly FIX11's).
+      {
+        const rc = restart([
+          'ad5_checks = 0',
+          'ad5_failed = 0',
+          'local function ok(cond)',
+          '  ad5_checks = ad5_checks + 1',
+          '  if not cond then ad5_failed = ad5_failed + 1 end',
+          'end',
+          'local function run()',
+          '  do',
+          '    local blk = "a(" .. string.rep("c", 40) .. ")"',
+          '    local s = string.rep(blk, 3) .. "z"',
+          '    local f1, f2 = s:find("a" .. string.rep("%b()a", 2) .. "%b()z")',
+          '    ok(f1 == 1 and f2 == 130)',
+          '  end',
+          '  do',
+          '    local blk = "a(" .. string.rep("c", 40) .. ")"',
+          '    ok(string.rep(blk, 3):find("a" .. string.rep("%b()a", 5) .. "z") == nil)',
+          '  end',
+          '  do',
+          '    local f1, f2 = ("a(x)[y]{z}w"):find("a%b()%b[]%b{}w")',
+          '    ok(f1 == 1 and f2 == 11)',
+          '  end',
+          '  do',
+          '    local f1, f2 = ("a((x)(y))b((z))w"):find("a%b()b%b()w")',
+          '    ok(f1 == 1 and f2 == 16)',
+          '  end',
+          '  do',
+          '    local blk = "(" .. string.rep("c", 40) .. ")"',
+          '    local s = "a" .. blk .. "a" .. blk .. "z"',
+          '    local f1, f2 = s:find("a(%b())a%1z")',
+          '    ok(f1 == 1 and f2 == 87)',
+          '  end',
+          '  do',
+          '    local s = "a" .. string.rep("c", 40) .. "ab" .. string.rep("c", 40) .. "bz"',
+          '    local f1, f2 = s:find("%baa%bbbz")',
+          '    ok(f1 == 1 and f2 == 85)',
+          '  end',
+          '  do',
+          '    local blk = "(" .. string.rep("c", 40) .. ")"',
+          '    local s = string.rep("a", 10) .. blk .. "a" .. blk .. "z"',
+          '    local f1, f2 = s:find("^a*a*%b()a%b()z")',
+          '    ok(f1 == 1 and f2 == 96)',
+          '  end',
+          '  do',
+          '    local blk = "(" .. string.rep("c", 40) .. ")"',
+          '    local s = string.rep("a", 20) .. blk .. "a" .. blk .. "a"',
+          '    ok(s:find("^a*a*" .. string.rep("%b()a", 300) .. "z") == nil)',
+          '  end',
+          '  do',
+          '    local unit = "a(" .. string.rep("c", 40) .. ")a(" .. string.rep("c", 40) .. ")z"',
+          '    local cnt, tot = 0, 0',
+          '    for m in string.rep(unit, 200):gmatch("a%b()a%b()z") do cnt = cnt + 1 tot = tot + #m end',
+          '    ok(cnt == 200 and tot == 17400)',
+          '  end',
+          '  do',
+          '    local s = string.rep("a", 5) .. "(x)[x]{x}<x>/x\\\\|x!@x#$x%^x&"',
+          '    local p = "^a*a*%b()%b[]%b{}%b<>%b/\\\\%b|!%b@#%b$%%b^&"',
+          '    local f1, f2 = s:find(p)',
+          '    ok(f1 == 1 and f2 == 32)',
+          '  end',
+          'end',
+          'callbacks:add("frame", function() run() ad5_ran = (ad5_ran or 0) + 1 end)',
+        ].join('\n'));
+        expect(rc === 0, 'scenario ad5: the fidelity script should load', { rc });
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        runFrames(1);
+        const checks = readGlobal('ad5_checks');
+        const failed = readGlobal('ad5_failed');
+        const ran = readGlobal('ad5_ran');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const errors = stat(STAT.ERROR_COUNT) - errBefore;
+        expect(ran === 1, 'scenario ad5: the fidelity frame callback must run', { ran });
+        expect(failed === 0 && checks === 10,
+          'scenario ad5: every FIX12 fidelity check must pass exactly (10 ok() calls)',
+          { checks, failed });
+        expect(quotaErrors === 0 && errors === 0,
+          'scenario ad5: legitimate shapes must record zero errors of any kind',
+          { quotaErrors, errors });
+        result.scenarios.ad5_legit_fidelity = {
+          ran: 'frame callback, 1 frame, DEFAULT quota',
+          checks, failed, quotaErrorCount: quotaErrors, errorCount: errors,
+        };
+      }
+    }
+
+    result.asserts = 'all scenarios a-ad passed';
     return result;
   } finally {
     if (watchdog) clearTimeout(watchdog);

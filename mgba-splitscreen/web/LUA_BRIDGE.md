@@ -327,11 +327,42 @@ Every Lua engine context in this fork is bounded (engine side:
     and 5000 × `(c^40)` pure-`%b` gmatch exact in one frame),
     and anchored/single-start `%b` over one huge span passes
     exactly (ac6). A capture-`%b` backreference re-compares at
-    most `B` memcmp bytes per start beyond the priced scan, and
-    sequential `%b` items consume disjoint spans within an
-    attempt (a failing scan ends it), so one `B` per start is
-    the right dimension, with `F × W` pricing many-item
-    patterns.
+    most `B` memcmp bytes per start beyond the priced scan.
+    **Since FIX12 every `%b` width dimension uses the sequential
+    width `S = min(nEff, Σ Bi)`** — the sum over `%b` ITEMS of
+    `Bi`, the exact span of that item's pair (occurrences summed,
+    distinct pairs still scanned once each, no new scans): the
+    FIX11 audit claimed sequential items' disjoint spans make
+    one `B` per start the right dimension, but disjointness
+    bounds their SUM by the subject, not by `B`.
+    `"a" .. ("%b()a" ×500) .. "z"` over (`a(c^1045)`) ×1000
+    charged 3,935,913 total (literal `F × W` = 2,502,000; FIX11
+    floor `F × B/16` = 65,437 at `B` = 1047, one block;
+    base/analysis/scan the rest), fitting the frame budget,
+    while each start walked up to 500 sequential blocks:
+    **271 ms/frame, 267 ms gmatch first iteration** measured
+    pre-FIX12; load-scaled (128-byte blocks ×8000, 1000 items)
+    41,744,569 fitting the load budget, **734 ms at load**. The
+    starts floor is now `F × S/16` (probe `S` = 523,500, floor
+    32,718,750, total 34,152,663, rejected at frame budget; the
+    same shape fits load at that total and burns ~279 ms, inside
+    the 500 ms deadline; load shape `S` = 127,000, floor
+    63,500,000, rejected at load), the segment product's attempt
+    width `wf = max(W, S)` in BOTH the first term and the gmatch
+    per-iteration term (every partition path walks the items in
+    sequence), the bare/anchored floor `S/16` and the
+    per-iteration balance floor `max(Rb, S)/16`. The
+    `min(nEff, …)` cap is the disjointness bound itself — one
+    attempt's successful spans are disjoint and a failing scan
+    walks at most to the subject end, so no attempt or partition
+    path scans more than `nEff` `%b` bytes; an uncapped sum
+    would reject legitimate many-item patterns over small
+    subjects (proof ad5 pins that passing side). `S ≥ B` with
+    equality for a single `%b` item, so single-item charges are
+    exactly FIX11's and ac5/ac6 pass unchanged; a capture
+    containing sequential `%b` items re-compares at most its
+    capture length, whose invisible part is bounded by `S` the
+    same way.
     Capture-`%b` + backreference audit: a backreference to a
     capture containing `%b` re-compares up to the capture length,
     whose invisible part is bounded by `B` (`W` already adds the
@@ -1265,6 +1296,48 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
     open==close, no-open nil, nested, multiple pairs, capture
     match, frontier+gate.
 
+- **ad. sequential `%b` width `S = min(nEff, Σ Bi)` (FIX12)** —
+  the re-review HOLD: starts × Σ spans of sequential `%b` items.
+  FIX11's audit claimed disjoint sequential spans make one `B`
+  per start the right dimension; disjointness bounds the sum by
+  the subject, not by `B`. `"a" .. ("%b()a" ×500) .. "z"` over
+  (`a(c^1045)`) ×1000 charged 3,935,913 fitting the frame budget
+  while each start walked up to 500 blocks: **271 ms/frame,
+  267 ms gmatch first iteration** (measured pre-FIX12);
+  load-scaled (128-byte blocks ×8000, 1000 items) 41,744,569
+  fitting load, **734 ms**. Every width dimension now uses
+  `S = min(nEff, Σ Bi)` over `%b` items (occurrences summed,
+  distinct pairs scanned once): starts floor `F × S/16`,
+  segment product `wf = max(W, S)` in firstTerm and itTerm,
+  bare floor `S/16`, per-iteration floor `max(Rb, S)/16`:
+  - **ad1** HOLD shape frame containment: 20/20 quota errors,
+    pre-delegation rejection (`S` = 523,500, floor 32,718,750,
+    total 34,152,663);
+  - **ad2** load-scaled containment find/match/gsub/gmatch-first:
+    `rc -4` each (`S` = 127,000, floor 63,500,000, total
+    65,228,569), good load after;
+  - **ad3** gmatch audit: first-iteration frame containment
+    20/20 (floor in c1), plus the segment variant
+    `"a*a*" .. ("%b()a" ×500) .. "z"` at load
+    find/match/gsub/gmatch-first `rc -4` each (`wf = max(W, S)`
+    in the segment product of both terms);
+  - **ad4** scaled FITTING frame+load: (`a(c^1045)`) ×250 with
+    120 items, floor 1,963,125, total 2,318,594 of 5M, 20/20
+    exact zero quota; load (`a(c^253)`) ×3500 with 450 items,
+    floor 25,101,562, total 26,341,959 of 50M, `rc 0` exact
+    (sized ~46%/~53% of each budget so the real sequential-walk
+    work keeps deadline margin under machine load, like ac4);
+  - **ad5** legitimate multi-`%b` fidelity, frame callback,
+    zero errors, 10 exact checks: sequential match/fail,
+    multiple pairs, nested sequential, capture-`%b`
+    backreference, open==close sequential, segment+sequential,
+    the `min(nEff, Σ Bi)` cap passing side (300 items over a
+    106-byte subject — uncapped Σ = 12,600 would reject via the
+    segment product, `S` = 106 passes exact nil), gmatch
+    multi-`%b` small blocks ×200 exact, 9 pairs sequential on
+    the fallback bound. ac5/ac6 fixtures run unchanged in the
+    same suite (single-`%b` charges are exactly FIX11's).
+
 The wave-2 proof (`proof.mjs` family) continues to run unchanged as a
 regression gate.
 
@@ -2185,6 +2258,84 @@ FIX11 directly (redistributed without an executor round, as
 instructed) and ran every gate; no executor diff was audited
 because none was produced.
 
+## FIX12 measured gate run (2026-12-29, same machine/toolchain: nobara-pc, emcc 7.0.5, node v25.4.0)
+
+This round covers the FIX12 re-review HOLD — starts × Σ spans of
+sequential `%b` items: FIX11's audit claimed disjoint sequential
+spans make one `B` per start the right dimension, but
+disjointness bounds their sum by the subject, not by `B`.
+`"a" .. ("%b()a" ×500) .. "z"` over (`a(c^1045)`) ×1000 charged
+3,935,913 total (literal `F × W` = 2,502,000; FIX11 floor
+`F × B/16` = 65,437 at `B` = 1047; base 65,657 + analysis
+320,256 + scan 1,048,000) fitting the frame budget while each
+start walked up to 500 sequential blocks (**271 ms/frame,
+267 ms gmatch first iteration**, measured pre-FIX12 on this
+machine, probe before the fix); load-scaled (128-byte blocks
+×8000, 1000 items) charged 41,744,569 fitting the load budget
+and burned **734 ms at load**. Every `%b` width dimension now
+uses the sequential width `S = min(nEff, Σ Bi)` over `%b` items
+(`Bi` the exact span of the item's pair, occurrences summed,
+distinct pairs scanned once — no new subject scans, scan charge
+unchanged): starts floor `F × S/16`, segment product
+`wf = max(W, S)` in firstTerm AND itTerm, bare/anchored floor
+`S/16`, per-iteration balance floor `max(Rb, S)/16`. Probe
+`S` = 523,500, floor 32,718,750, total 34,152,663, rejected at
+the frame budget (the same shape fits load at that total,
+~279 ms inside the 500 ms deadline); load shape `S` = 127,000,
+floor 63,500,000, total 65,228,569, rejected at load.
+
+**Build**: `source ~/emsdk/emsdk_env.sh && bash
+mgba-splitscreen/web/build.sh` exit 0; wasm **1,214,337 B** (+108 B
+over the FIX11 1,214,229), js 73,316 B (unchanged).
+
+**Node quota proof** (`quota-proof-node.mjs`, scenarios a–ad, 2
+clean runs, both exit 0; run 1 / run 2 — load average ~4–8
+during the gate):
+
+| Scenario | Measured |
+| --- | --- |
+| ad1 | frame HOLD shape rotate find/match/gsub: **20/20 quota, 4.29 / 4.13 ms/frame** (was 271 ms at a fitting 3,935,913 charge) |
+| ad2 | load-scaled find/match/gsub/gmatch-first: **`rc -4` each, 4.63–4.90 / 4.70–5.29 ms** (was 734 ms), good load after `rc 0` |
+| ad3 | gmatch frame first-iteration: **20/20 quota, 4.21 / 4.17 ms/frame** (was 267 ms); segment variant load find/match/gsub/gmatch-first **`rc -4` each, 4.93–5.25 / 4.77–5.06 ms** |
+| ad4 | scaled FITTING frame (total 2,318,594 of 5M): **20/20 exact, 0 quota errors, 19.89 / 19.71 ms/frame**; load (26,341,959 of 50M): **`rc 0` exact, 277.07–295.99 / 269.08–272.27 ms** |
+| ad5 | multi-`%b` fidelity **10/10 exact, 0 errors** (sequential match/fail, multiple pairs, nested, capture backref, open==close sequential, segment+sequential, `min(nEff, Σ Bi)` cap, gmatch ×200 blocks, 9 pairs) |
+| ac5/ac6 | fixtures unchanged: 5000 × `a(c^40)z` **5000/5000 exact, 4.84 / 4.41 ms**, 5000 × `(c^40)` pure `%b()` **5000/5000 exact, 4.17 / 4.02 ms**; ac6 fidelity **12/12 exact, 0 errors** |
+| s, v6, w8, x7, z6, aa7, ab7 | **94/94**, **9/9**, **11/11**, **21/21**, **12/12**, **8/8**, **12/12** — 0 failed, 0 errors (both runs; no a–ac scenario broke) |
+| rest a–ad | full suite asserted `all scenarios a-ad passed` in both clean runs, exit 0 both |
+
+**Socket node** (`socket-node.mjs`, unmodified): exit 0,
+`sandbox_ok 1, surface_ok 1`. **Wave-2 counter** (`proof-node.mjs`):
+exit 0, counter **0→601/600**.
+
+**Socket E2E** (arcade, `FORK_WEB_DIR` = this worktree, dist copies
+the 1,214,337 B wasm / 73,316 B js measured above): PASS
+exit 0, 2 runs — pingMs 796.1 / 795.9 (rttAvg 15.92 / 15.92 ms),
+bwMs 147.9 / 160.3 (1.69 / 1.56 MiB/s), counters hostSent 478,
+hostRecv 275912, guestSent 275912, guestRecv 478, hostEof 2,
+errors 0, reconnect 16/15/15/16 exact in both runs.
+
+**Honest scope notes**: (1) patterns without `%b` charge exactly
+what FIX11 charged (`S` = 0, floors inert), and a single `%b`
+item has `S = B`, so every FIX10/FIX11 single-item charge —
+including ac1–ac6 — is unchanged; occurrences reuse the
+per-pair width scans, so the estimator runs no new subject
+scans and the scan charge is unchanged. (2) `S` is conservative
+in the documented direction: it counts every `%b` item whether
+or not an attempt reaches it and `Bi` is the pair's longest
+span, so short actual spans still pay the pair maximum; the
+`min(nEff, …)` cap is the disjointness bound itself (one
+attempt's successful spans are disjoint, a failing scan walks
+at most to the end — an uncapped `Σ Bi` in `wf` would reject
+legitimate many-item patterns over small subjects, ad5's cap
+check), and ad5/ac5/ac6 pin the passing side. The scaled
+fitting pin ad4 is sized ~46%/~53% of each budget, like ac4,
+so the real sequential-walk work keeps deadline margin under
+machine load. (3) Executor: opencode's weekly usage limit was
+already known to be exhausted, so the coordinator implemented
+FIX12 directly (redistributed without an executor round, as
+instructed) and ran every gate; no executor diff was audited
+because none was produced.
+
 ## Third-party attribution (MIT)
 
 
@@ -2270,7 +2421,15 @@ source comment at the adapted functions.
   reachability tracking beyond the gate count — many gate bytes
   plus one huge balanced span can reject a fast search; the
   proof's ac5/ac6 pin the passing side: repeated small blocks,
-  anchored and single-start huge spans) (the proof's x7 pins the small/anchored
+  anchored and single-start huge spans); **since FIX12** a
+  many-`%b`-item pattern is charged the sequential width
+  `S = min(nEff, Σ Bi)` in the starts floor, the segment
+  product (both terms) and the balance floors even when an
+  attempt reaches only some items or their actual spans are
+  shorter than the pair maximum `Bi` (no reachability tracking,
+  like `W`; the proof's ad5/ac5/ac6 pin the passing side:
+  repeated small blocks, the `min(nEff, …)` cap over a small
+  subject, anchored/single-start huge spans) (the proof's x7 pins the small/anchored
   passing sides; w8's 5000-byte PATTERN needle passes a load at
   `5000×5000` = 25M but the same call is now legitimately
   rejectable in a 5M frame); a pattern find/match/gsub/gmatch over a

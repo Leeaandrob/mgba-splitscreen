@@ -96,7 +96,22 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    Anchored patterns keep B/16 only; gmatch pays the floor in
  *    c1 (later iterations scan a suffix of the priced starts, so
  *    c2 keeps its one-scan floor); repeated small balanced blocks
- *    keep B at the block span and pass exactly. Subject scans are cached per distinct
+ *    keep B at the block span and pass exactly. Since FIX12 every
+ *    %b width dimension uses the SEQUENTIAL width
+ *    S = min(subject, sum of Bi over %b items), Bi the exact span
+ *    of the item's pair: FIX11's audit claimed disjoint sequential
+ *    spans make one B per start the right dimension, but
+ *    disjointness bounds their sum by the subject, not by B —
+ *    "a" .. ("%b()a" x500) .. "z" over ("a(c^1045)") x1000 charged
+ *    3,935,913 fitting the frame budget while each start walked
+ *    up to 500 blocks (271 ms/frame, 267 ms gmatch first iteration
+ *    pre-FIX12; load-scaled 41,744,569 fitting load, 734 ms). The
+ *    starts floor is F * S/16, the segment product's attempt width
+ *    max(W, S) in both the first and the gmatch per-iteration term,
+ *    the bare floor S/16 and the per-iteration balance floor
+ *    max(Rb, S)/16; S >= B with equality for one %b item, so
+ *    single-item charges are unchanged, and occurrences reuse the
+ *    per-pair scans (no new subject scans). Subject scans are cached per distinct
  *    (bitmap, count) shape (at most 8; the 9th saturates) and the
  *    instance list is capped (1024; beyond saturates) — a conservative
  *    worst case, so some fast
