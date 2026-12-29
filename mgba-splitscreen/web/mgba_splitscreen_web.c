@@ -17,6 +17,10 @@
  *   mgs_save_state(player) -> size   capture one core's save state
  *   mgs_state_ptr() -> ptr           the captured save state bytes
  *   mgs_load_state(player) -> int    restore the captured state into a core
+ *   mgs_script_init() -> int          initialize Lua on player 0 (synthetic GBA if needed)
+ *   mgs_script_load(ptr, len) -> int  load a Lua source buffer
+ *   mgs_script_get_global_int(name, len) -> int  read an integer; INT_MIN on failure
+ *   mgs_script_quit()                 detach and release the script context
  *   mgs_quit()                       tear everything down
  */
 #include <mgba/core/core.h>
@@ -31,8 +35,14 @@
 #include <mgba/gba/interface.h>
 #include <mgba-util/vfs.h>
 #include <mgba-util/audio-buffer.h>
+#ifdef ENABLE_SCRIPTING
+#include <mgba/script/context.h>
+#include <mgba/script/base.h>
+#include <mgba/core/scripting.h>
+#endif
 #include <emscripten/emscripten.h>
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -111,6 +121,16 @@ void mgs_enable_debug(void) {
 static struct Player g_players[MAX_PLAYERS];
 static int g_count = 0;
 static enum mPlatform g_platform = mPLATFORM_NONE;
+#ifdef ENABLE_SCRIPTING
+/* The single context follows player 0 when its core is replaced. */
+static struct mScriptContext g_script_ctx;
+static bool g_script_ready;
+static bool g_script_attached;
+static bool g_synthetic_core;
+#endif
+
+EMSCRIPTEN_KEEPALIVE void mgs_script_quit(void);
+EMSCRIPTEN_KEEPALIVE void mgs_quit(void);
 
 /* Per-frame stepping stats, for profiling the cooperative loop. */
 static int g_stat_steps = 0;
@@ -282,6 +302,8 @@ void mgs_init(int count) {
 	/* Silent-by-default logger: suppress DEBUG/INFO so mLog never falls back to
 	 * printf/vprintf (see the logging note above). WARN/ERROR/FATAL still pass. */
 	install_logger(mLOG_WARN | mLOG_ERROR | mLOG_FATAL | mLOG_GAME_ERROR, false);
+	mgs_script_quit();
+	if (g_count) mgs_quit();
 	g_count = count < 1 ? 1 : (count > MAX_PLAYERS ? MAX_PLAYERS : count);
 	memset(g_players, 0, sizeof(g_players));
 	memset(g_asleep, 0, sizeof(g_asleep));
@@ -319,9 +341,26 @@ int mgs_load_rom(const uint8_t* rom, size_t len) {
 	for (int i = 0; i < g_count; ++i) {
 		struct Player* p = &g_players[i];
 		if (p->core) {
-			if (p->running) {
+			#ifdef ENABLE_SCRIPTING
+			if (i == 0 && g_script_attached) {
+				mScriptContextDetachCore(&g_script_ctx);
+				g_script_attached = false;
+			}
+			#endif
+			if (p->running
+#ifdef ENABLE_SCRIPTING
+				&& !(i == 0 && g_synthetic_core)
+#endif
+			) {
 				p->core->unloadROM(p->core);
 			}
+#ifdef ENABLE_SCRIPTING
+			if (i == 0 && g_synthetic_core) {
+				mCoreConfigDeinit(&p->core->config);
+				g_synthetic_core = false;
+				g_platform = mPLATFORM_NONE;
+			}
+#endif
 			p->core->deinit(p->core);
 			free(p->core);
 			p->core = NULL;
@@ -391,9 +430,154 @@ int mgs_load_rom(const uint8_t* rom, size_t len) {
 		 * translation in mgs_set_keys. GB link wiring uses the dedicated
 		 * two-device GBSIOLockstep path above. */
 		p->running = true;
+#ifdef ENABLE_SCRIPTING
+			if (i == 0 && g_script_ready) {
+				mScriptContextAttachCore(&g_script_ctx, p->core);
+				g_script_attached = true;
+			}
+#endif
 	}
 	memset(g_last_fc, 0, sizeof(g_last_fc));
 	return 0;
+}
+
+#ifdef ENABLE_SCRIPTING
+/* Lua starts with full standard libraries and mGBA also creates socket. Clear
+ * these globals before user code; basename-only loads avoid Lua's require shim.
+ * This is a Family Mode surface reduction, not a CPU/memory quota. `emu`
+ * intentionally exposes the attached core's memory. */
+static const char g_sandbox_prelude[] =
+	"io=nil; os=nil; package=nil; debug=nil; require=nil; "
+	"dofile=nil; loadfile=nil; load=nil; socket=nil\n";
+
+static void script_drop_synthetic_core(void) {
+	if (!g_synthetic_core) return;
+	struct Player* p = &g_players[0];
+	if (p->core) {
+		mCoreConfigDeinit(&p->core->config);
+		p->core->deinit(p->core);
+		free(p->core);
+	}
+	memset(p, 0, sizeof(*p));
+	g_synthetic_core = false;
+	g_platform = mPLATFORM_NONE;
+}
+#endif
+
+EMSCRIPTEN_KEEPALIVE
+int mgs_script_init(void) {
+#ifndef ENABLE_SCRIPTING
+	return -100;
+#else
+	if (g_script_ready) return 0;
+	if (!g_count) mgs_init(1);
+	struct Player* p = &g_players[0];
+	if (!p->core) {
+		p->core = mCoreCreate(mPLATFORM_GBA);
+		if (!p->core) return -1;
+		if (!p->core->init(p->core)) {
+			free(p->core);
+			p->core = NULL;
+			return -2;
+		}
+		g_synthetic_core = true;
+		p->core->busWrite32(p->core, 0x020000C0, 0xEAFFFFFE);
+		if (p->core->setAudioBufferSize) p->core->setAudioBufferSize(p->core, 2048);
+		p->core->opts.volume = 0x100;
+		mCoreInitConfig(p->core, NULL);
+		mCoreLoadConfig(p->core);
+		p->core->setVideoBuffer(p->core, p->video, MAX_W);
+		p->core->reset(p->core);
+		p->core->currentVideoSize(p->core, &p->width, &p->height);
+		p->platform = mPLATFORM_GBA;
+		p->running = true;
+		g_platform = mPLATFORM_GBA;
+	}
+	mScriptContextInit(&g_script_ctx);
+	g_script_ready = true;
+	mScriptContextAttachStdlib(&g_script_ctx);
+	mScriptContextRegisterEngines(&g_script_ctx);
+	struct VFile* vf = VFileFromConstMemory(g_sandbox_prelude, sizeof(g_sandbox_prelude) - 1);
+	if (!vf) {
+		mgs_script_quit();
+		script_drop_synthetic_core();
+		return -3;
+	}
+	bool loaded = mScriptContextLoadVF(&g_script_ctx, "sandbox.lua", vf);
+	vf->close(vf);
+	if (!loaded) {
+		mgs_script_quit();
+		script_drop_synthetic_core();
+		return -4;
+	}
+	mScriptContextAttachCore(&g_script_ctx, p->core);
+	g_script_attached = true;
+	return 0;
+#endif
+}
+
+EMSCRIPTEN_KEEPALIVE
+int mgs_script_load(const uint8_t* ptr, size_t len) {
+#ifndef ENABLE_SCRIPTING
+	(void) ptr; (void) len;
+	return -100;
+#else
+	if (!g_script_ready) return -1;
+	if (!ptr || !len || len > 1024u * 1024u) return -2;
+	struct VFile* vf = VFileMemChunk(ptr, len);
+	if (!vf) return -3;
+	/* A slash would cause the Lua engine to inject a require shim. */
+	bool loaded = mScriptContextLoadVF(&g_script_ctx, "script.lua", vf);
+	vf->close(vf);
+	return loaded ? 0 : -4;
+#endif
+}
+
+/* INT_MIN means missing, unsupported, out of range, or not initialized. */
+EMSCRIPTEN_KEEPALIVE
+int mgs_script_get_global_int(const char* name, size_t len) {
+#ifndef ENABLE_SCRIPTING
+	(void) name; (void) len;
+	return -100;
+#else
+	if (!g_script_ready || !name || !len || len > 128) return INT_MIN;
+	char key[129];
+	memcpy(key, name, len);
+	key[len] = '\0';
+	/* mScriptContextGetGlobal only reads the context rootScope, which does
+	 * not see globals assigned by Lua code. Ask the Lua engine directly,
+	 * as mGBA's own scripting tests do (lua->getGlobal). The coerced value
+	 * is a fresh reference owned by the caller. */
+	struct mScriptEngineContext* engine =
+		HashTableLookup(&g_script_ctx.engines, "lua");
+	if (!engine || !engine->getGlobal) return INT_MIN;
+	struct mScriptValue* value = engine->getGlobal(engine, key);
+	if (!value) return INT_MIN;
+	double number;
+	if (value->type == mSCRIPT_TYPE_MS_S32) number = value->value.s32;
+	else if (value->type == mSCRIPT_TYPE_MS_U32) number = value->value.u32;
+	else if (value->type == mSCRIPT_TYPE_MS_S64) number = (double) value->value.s64;
+	else if (value->type == mSCRIPT_TYPE_MS_U64) number = (double) value->value.u64;
+	else if (value->type == mSCRIPT_TYPE_MS_F32) number = value->value.f32;
+	else if (value->type == mSCRIPT_TYPE_MS_F64) number = value->value.f64;
+	else {
+		mScriptValueDeref(value);
+		return INT_MIN;
+	}
+	mScriptValueDeref(value);
+	if (number != number || number <= (double) INT_MIN || number > (double) INT_MAX) return INT_MIN;
+	return (int) number;
+#endif
+}
+
+EMSCRIPTEN_KEEPALIVE
+void mgs_script_quit(void) {
+#ifdef ENABLE_SCRIPTING
+	if (g_script_attached) mScriptContextDetachCore(&g_script_ctx);
+	g_script_attached = false;
+	if (g_script_ready) mScriptContextDeinit(&g_script_ctx);
+	g_script_ready = false;
+#endif
 }
 
 #define FRAME_CYCLES 280896 /* GBA VIDEO_TOTAL_LENGTH; GB supplies its own value */
@@ -905,12 +1089,20 @@ unsigned mgs_gb_read_sc(int player) {
 
 EMSCRIPTEN_KEEPALIVE
 void mgs_quit(void) {
+	mgs_script_quit();
 	for (int i = 0; i < g_count; ++i) {
 		struct Player* p = &g_players[i];
 		if (p->core) {
-			if (p->running) {
+			if (p->running
+#ifdef ENABLE_SCRIPTING
+				&& !(i == 0 && g_synthetic_core)
+#endif
+			) {
 				p->core->unloadROM(p->core);
 			}
+#ifdef ENABLE_SCRIPTING
+			if (i == 0 && g_synthetic_core) mCoreConfigDeinit(&p->core->config);
+#endif
 			p->core->deinit(p->core);
 			free(p->core);
 			p->core = NULL;
@@ -929,4 +1121,7 @@ void mgs_quit(void) {
 	g_state_size = 0;
 	g_count = 0;
 	g_platform = mPLATFORM_NONE;
+#ifdef ENABLE_SCRIPTING
+	g_synthetic_core = false;
+#endif
 }
