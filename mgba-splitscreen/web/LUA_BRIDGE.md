@@ -53,8 +53,8 @@ local copy. Since `INT_MIN` is the sentinel, it cannot be returned as a value.
 
 Before loading user scripts, a Lua prelude clears `io`, `os`, `package`,
 `debug`, `require`, `dofile`, `loadfile`, `load`, and `socket`. Script filenames
-have no slash so the engine does not add its `require` shim. The bridge does
-not attach the socket, storage, or raw input script APIs. String, table, math,
+have no slash so the engine does not add its `require` shim. The bridge attaches the socket only when a synchronous `mgsSocketHost` is
+provided; storage and raw input script APIs remain unattached. String, table, math,
 coroutine, utf8, print, warn, callbacks, and `emu` remain available. `emu`
 intentionally exposes memory of player 0's own core. This surface reduction
 does not impose CPU or memory limits and is not a complete isolation boundary.
@@ -114,3 +114,68 @@ compat (future DataChannel-backed `socket`), CPU/memory quotas for scripts,
 and `start` callback timing on attach (scripts loaded after attach see
 `emu` directly; deferred-init scripts waiting on `start` need the host to
 fire it, which this bridge does not do yet).
+
+## Opt-in host socket
+
+After the Family Mode prelude, `mgs_script_init` checks for
+`Module.mgsSocketHost.tcp`. Only then it exports `_arcade_socket.create` and
+loads the embedded Lua shim. The shim captures `create`, removes
+`_arcade_socket` and `_socket`, and exposes `socket.bind`, `socket.tcp`, and
+`socket.connect` plus nonblocking socket methods. Without the host, `socket`
+stays nil; the original synthetic proof is unchanged. `io` and `os` remain
+nil in both modes.
+
+The synchronous host methods are `bind(addr,port)`, `tcp()`, `listen(handle)`,
+`accept(handle)`, `connect(handle,host,port)`, `send(handle,Uint8Array)`,
+`receive(handle,cap)`, `hasdata(handle,kind)`, `close(handle,kind)`, and
+`last_error()`. Handles are positive integers; `0` signals allocation or
+accept failure. Other status calls use `-1` on error. `kind` is 0 for a
+session and 1 for a listener. The C bridge clamps receive to 64 KiB, catches
+missing host methods and JS exceptions, and translates failures to
+`nil, message` using the host error string. A failed nonblocking receive
+returns an empty internal mScript string and the shim returns nil plus the
+recorded error. `send(data,i,j)` slices with Lua indices before calling the
+host. `select` is nonblocking even when given a timeout. Failed `connect`
+closes its host handle, so the same socket can retry with a fresh handle;
+calling `connect` again after success returns `nil, "invalid state"`. A fresh
+unconnected `tcp` socket reports `hasdata() == false` (no poll `error`).
+
+Wrapper state is private to method closures. Closing a socket removes it from
+the poll registry and releases its raw userdata; close is idempotent, and
+later methods return `nil, "closed"`. The registry has weak values, so a
+dropped unclosed wrapper can be collected and its raw deinitializer closes
+the host session. `socket._live()` counts registered open wrappers for proofs.
+
+Every boundary copies: Lua string to mScript string, C WASM heap to JS
+`Uint8Array` on send, JS bytes into the WASM heap on receive, and mScript
+string to Lua string. The page adapter makes further copies into and out of
+the Rust hub. No zero-copy claim applies.
+
+After rebuilding the web core, `node mgba-splitscreen/web/proof/socket-node.mjs`
+checks the Lua surface against an in-memory host, including close/EOF, the
+sandbox globals, hidden wrapper state, 2,000-iteration create/close,
+would-block-accept and failed-bind leak loops (`socket._live()` back to
+baseline, host sessions deleted on close), connect retry, edge-triggered
+poll, closed-socket errors, and dropped-socket GC. This proof does not
+exercise the DataChannel or browsers.
+
+The C/EM_JS entry points are `mgs_host_sock_available`, `bind`, `tcp`,
+`listen`, `accept`, `connect`, `send`, `receive`, `hasdata`, `close`, and
+`last_error` (the latter ten with the `mgs_host_sock_` prefix). The Lua
+callback event for readable listeners or sessions is `received`; failures
+dispatch `error`. `add` returns a callback id, `remove` deletes it, and
+`poll` is invoked every emulated frame for open shim sockets. Poll fires
+`received` once on entering ready and `error` once per distinct error; a
+not-ready or would-block observation rearms it. If a callback successfully
+receives or accepts during dispatch, the next poll may fire again while more
+data or connections remain. Frame polling snapshots the registry so callbacks
+can close sockets during dispatch.
+
+Measured gate run (2026-12-29, nobara-pc, coordinator, cross-review fix
+round): `bash mgba-splitscreen/web/build.sh` exit 0; wasm 1,176,135 B
+(+1,929 B vs the 1,174,206 B first socket build; +10,405 B vs the
+1,165,730 B wave-2 socketless build), js 72,956 B. `proof-node.mjs`
+regression PASS (sandbox_ok=1, counter 0->601/600, socket nil without a
+host) and `proof/socket-node.mjs` PASS
+(`{"sandbox_ok":1,"surface_ok":1,"gc_skipped":0,"host_live":0}`).
+Two-browser DataChannel proof lives in superseed-arcade issue #8.
