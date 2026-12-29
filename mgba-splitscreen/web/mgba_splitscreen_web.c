@@ -20,6 +20,13 @@
  *   mgs_script_init() -> int          initialize Lua on player 0 (synthetic GBA if needed)
  *   mgs_script_load(ptr, len) -> int  load a Lua source buffer
  *   mgs_script_get_global_int(name, len) -> int  read an integer; INT_MIN on failure
+ *   mgs_script_set_quota(instr, mem) -> int  set per-context CPU/memory limits
+ *   mgs_script_quota_stat(which) -> int  read a quota/error statistic (INT_MIN = n/a)
+ *   mgs_script_copy_last_error(ptr, cap) -> int  copy the last error message
+ *   mgs_script_detach_core() -> int   detach the script context from the core
+ *   mgs_script_attach_core() -> int   attach to player 0's core; fires "start"
+ *   mgs_script_fire_start() -> int    fire the "start" callback explicitly
+ *   mgs_script_restart(ptr, len) -> int  fresh context + load (semantics in LUA_BRIDGE.md)
  *   mgs_script_quit()                 detach and release the script context
  *   mgs_quit()                       tear everything down
  */
@@ -39,6 +46,9 @@
 #include <mgba/script/context.h>
 #include <mgba/script/base.h>
 #include <mgba/core/scripting.h>
+#ifdef USE_LUA
+#include <mgba/internal/script/lua.h>
+#endif
 #endif
 #include <emscripten/emscripten.h>
 
@@ -127,6 +137,48 @@ static struct mScriptContext g_script_ctx;
 static bool g_script_ready;
 static bool g_script_attached;
 static bool g_synthetic_core;
+
+/* Family Mode script quota defaults, applied by every mgs_script_init()
+ * (including the implicit init inside mgs_script_restart). Measured
+ * baseline for one fresh context (openlibs + socket prelude + sandbox
+ * prelude + emu adapter) is ~37 KiB of Lua-side memory (LUA_BRIDGE.md);
+ * 16 MiB is ~450x that headroom. 5M VM instructions per external
+ * invocation (frame callback, load run) is ~2 orders of magnitude beyond
+ * any sane per-frame script while still bounding a runaway loop to
+ * milliseconds (a 200k-instruction spin is cut in ~1.5 ms/frame measured).
+ * Both are adjustable per session with mgs_script_set_quota; 0 disables a
+ * limit. */
+#define MGS_FAMILY_INSTR_LIMIT 5000000
+#define MGS_FAMILY_MEM_LIMIT (16u * 1024u * 1024u)
+
+/* mgs_script_quota_stat(which) selectors. Values that do not fit an int
+ * return INT_MIN. Error codes match enum mScriptLuaError. */
+#define MGS_STAT_INSTR_LIMIT 0
+#define MGS_STAT_INSTR_LAST 1
+#define MGS_STAT_MEM_LIMIT 2
+#define MGS_STAT_MEM_USED 3
+#define MGS_STAT_MEM_PEAK 4
+#define MGS_STAT_MEM_DENIED 5
+#define MGS_STAT_ERROR_COUNT 6
+#define MGS_STAT_QUOTA_ERROR_COUNT 7
+#define MGS_STAT_LAST_ERROR_CODE 8
+#define MGS_STAT_SUPPRESSED_LOGS 9
+
+static struct mScriptEngineContext* script_lua_engine(void) {
+	return HashTableLookup(&g_script_ctx.engines, "lua");
+}
+
+/* "start" lifecycle: the bridge fires the script "start" callback once on
+ * every attach transition (initial attach in mgs_script_init, reattach in
+ * mgs_load_rom, explicit mgs_script_attach_core) and once after every
+ * successful mgs_script_load/mgs_script_restart while attached. Scripts
+ * using the deferred-init pattern (if emu then init() else
+ * callbacks:add("start", init) end) wake up on the attach fire; scripts
+ * that unconditionally register a "start" handler wake on the load fire.
+ * mgs_script_fire_start() fires it on demand. */
+static void script_fire_start(void) {
+	mScriptContextTriggerCallback(&g_script_ctx, "start", NULL);
+}
 #endif
 
 EMSCRIPTEN_KEEPALIVE void mgs_script_quit(void);
@@ -431,10 +483,13 @@ int mgs_load_rom(const uint8_t* rom, size_t len) {
 		 * two-device GBSIOLockstep path above. */
 		p->running = true;
 #ifdef ENABLE_SCRIPTING
-			if (i == 0 && g_script_ready) {
-				mScriptContextAttachCore(&g_script_ctx, p->core);
-				g_script_attached = true;
-			}
+		if (i == 0 && g_script_ready) {
+			mScriptContextAttachCore(&g_script_ctx, p->core);
+			g_script_attached = true;
+			/* Reattach after a ROM swap is an attach transition: wake
+			 * deferred-init scripts once. */
+			script_fire_start();
+		}
 #endif
 	}
 	memset(g_last_fc, 0, sizeof(g_last_fc));
@@ -497,6 +552,16 @@ int mgs_script_init(void) {
 	g_script_ready = true;
 	mScriptContextAttachStdlib(&g_script_ctx);
 	mScriptContextRegisterEngines(&g_script_ctx);
+#ifdef USE_LUA
+	/* Family Mode quota defaults (see MGS_FAMILY_* above); the engine's
+	 * own defaults are wider (5M instr / 32 MiB). */
+	{
+		struct mScriptEngineContext* engine = script_lua_engine();
+		if (engine) {
+			mScriptEngineLuaSetQuota(engine, MGS_FAMILY_INSTR_LIMIT, MGS_FAMILY_MEM_LIMIT);
+		}
+	}
+#endif
 	struct VFile* vf = VFileFromConstMemory(g_sandbox_prelude, sizeof(g_sandbox_prelude) - 1);
 	if (!vf) {
 		mgs_script_quit();
@@ -512,6 +577,10 @@ int mgs_script_init(void) {
 	}
 	mScriptContextAttachCore(&g_script_ctx, p->core);
 	g_script_attached = true;
+	/* Initial attach transition: fire "start" once. Before any script is
+	 * loaded this reaches no handlers and is harmless; deferred-init
+	 * scripts loaded later rely on the attach/load fires above. */
+	script_fire_start();
 	return 0;
 #endif
 }
@@ -529,7 +598,191 @@ int mgs_script_load(const uint8_t* ptr, size_t len) {
 	/* A slash would cause the Lua engine to inject a require shim. */
 	bool loaded = mScriptContextLoadVF(&g_script_ctx, "script.lua", vf);
 	vf->close(vf);
-	return loaded ? 0 : -4;
+	if (!loaded) return -4;
+	/* Fire "start" once per successful load while attached, so scripts
+	 * that register a "start" handler unconditionally wake up even though
+	 * they already saw `emu` (the deferred-init pattern that saw emu does
+	 * not register a handler, so this is a no-op for it). */
+	if (g_script_attached) {
+		script_fire_start();
+	}
+	return 0;
+#endif
+}
+
+/* Set the per-context quota. 0 = unlimited (explicit); values must be in
+ * [0, INT_MAX]. Returns 0 on success. */
+EMSCRIPTEN_KEEPALIVE
+int mgs_script_set_quota(int instrLimit, int memLimit) {
+#ifndef ENABLE_SCRIPTING
+	(void) instrLimit; (void) memLimit;
+	return -100;
+#else
+	if (!g_script_ready) return -1;
+	if (instrLimit < 0 || memLimit < 0) return -2;
+	struct mScriptEngineContext* engine = script_lua_engine();
+	if (!engine) return -3;
+#ifdef USE_LUA
+	mScriptEngineLuaSetQuota(engine, (uint64_t) instrLimit, (size_t) memLimit);
+	return 0;
+#else
+	return -3;
+#endif
+#endif
+}
+
+/* Read one quota/error statistic (MGS_STAT_* above). INT_MIN means the
+ * value is unavailable (no scripting, not initialized, no Lua engine, bad
+ * selector, or a value that does not fit an int). */
+EMSCRIPTEN_KEEPALIVE
+int mgs_script_quota_stat(int which) {
+#ifndef ENABLE_SCRIPTING
+	(void) which;
+	return INT_MIN;
+#else
+	if (!g_script_ready) return INT_MIN;
+	struct mScriptEngineContext* engine = script_lua_engine();
+	if (!engine) return INT_MIN;
+#ifdef USE_LUA
+	struct mScriptLuaStats stats;
+	mScriptEngineLuaGetStats(engine, &stats);
+	uint64_t value;
+	switch (which) {
+	case MGS_STAT_INSTR_LIMIT:
+		value = stats.instructionLimit;
+		break;
+	case MGS_STAT_INSTR_LAST:
+		value = stats.instructionLast;
+		break;
+	case MGS_STAT_MEM_LIMIT:
+		value = stats.memoryLimit;
+		break;
+	case MGS_STAT_MEM_USED:
+		value = stats.memoryUsed;
+		break;
+	case MGS_STAT_MEM_PEAK:
+		value = stats.memoryPeak;
+		break;
+	case MGS_STAT_MEM_DENIED:
+		value = stats.memoryDenied;
+		break;
+	case MGS_STAT_ERROR_COUNT:
+		value = stats.errorCount;
+		break;
+	case MGS_STAT_QUOTA_ERROR_COUNT:
+		value = stats.quotaErrorCount;
+		break;
+	case MGS_STAT_LAST_ERROR_CODE:
+		return stats.lastErrorCode;
+	case MGS_STAT_SUPPRESSED_LOGS:
+		value = stats.suppressedLogs;
+		break;
+	default:
+		return INT_MIN;
+	}
+	if (value > (uint64_t) INT_MAX) return INT_MIN;
+	return (int) value;
+#else
+	return INT_MIN;
+#endif
+#endif
+}
+
+/* Copy the last recorded script error message (NUL-terminated, at most
+ * cap-1 bytes copied) into ptr. Returns the full message length in bytes
+ * (a return >= cap means the message was truncated); 0 = no error
+ * recorded; negative = unavailable/invalid arguments. */
+EMSCRIPTEN_KEEPALIVE
+int mgs_script_copy_last_error(char* ptr, size_t cap) {
+#ifndef ENABLE_SCRIPTING
+	(void) ptr; (void) cap;
+	return -100;
+#else
+	if (!ptr || cap == 0) return -1;
+	if (!g_script_ready) return -2;
+	struct mScriptEngineContext* engine = script_lua_engine();
+	if (!engine || !engine->getError) return -3;
+	const char* error = engine->getError(engine);
+	if (!error) {
+		ptr[0] = '\0';
+		return 0;
+	}
+	size_t len = strlen(error);
+	size_t copy = len < cap - 1 ? len : cap - 1;
+	memcpy(ptr, error, copy);
+	ptr[copy] = '\0';
+	return (int) len;
+#endif
+}
+
+/* Detach the script context from the core (the "emu" global disappears;
+ * frame/keys/... callbacks stop firing). Idempotent. */
+EMSCRIPTEN_KEEPALIVE
+int mgs_script_detach_core(void) {
+#ifndef ENABLE_SCRIPTING
+	return -100;
+#else
+	if (!g_script_ready) return -1;
+	if (g_script_attached) {
+		mScriptContextDetachCore(&g_script_ctx);
+		g_script_attached = false;
+	}
+	return 0;
+#endif
+}
+
+/* Attach the script context to player 0's core. An attach transition fires
+ * the "start" callback once (waking deferred-init scripts). Idempotent: a
+ * call while already attached does nothing and fires nothing. */
+EMSCRIPTEN_KEEPALIVE
+int mgs_script_attach_core(void) {
+#ifndef ENABLE_SCRIPTING
+	return -100;
+#else
+	if (!g_script_ready) return -1;
+	struct Player* p = &g_players[0];
+	if (!p->core) return -2;
+	if (!g_script_attached) {
+		mScriptContextAttachCore(&g_script_ctx, p->core);
+		g_script_attached = true;
+		script_fire_start();
+	}
+	return 0;
+#endif
+}
+
+/* Fire the "start" callback explicitly (host-driven wakeup). */
+EMSCRIPTEN_KEEPALIVE
+int mgs_script_fire_start(void) {
+#ifndef ENABLE_SCRIPTING
+	return -100;
+#else
+	if (!g_script_ready) return -1;
+	script_fire_start();
+	return 0;
+#endif
+}
+
+/* Restart scripting with a fresh context: quit (detach + release the old
+ * context, old globals/callbacks/errors all dropped) + init (synthetic or
+ * real core preserved; Family Mode quota defaults re-applied; attach fires
+ * "start" with no handlers yet) + load. On a successful load "start" fires
+ * once more (see mgs_script_load). A load failure leaves a fresh, empty
+ * context (the invalid script did not run) and returns the load error;
+ * the core is untouched either way. */
+EMSCRIPTEN_KEEPALIVE
+int mgs_script_restart(const uint8_t* ptr, size_t len) {
+#ifndef ENABLE_SCRIPTING
+	(void) ptr; (void) len;
+	return -100;
+#else
+	if (!ptr || !len || len > 1024u * 1024u) return -2;
+	mgs_script_quit();
+	int init = mgs_script_init();
+	if (init != 0) {
+		return init;
+	}
+	return mgs_script_load(ptr, len);
 #endif
 }
 

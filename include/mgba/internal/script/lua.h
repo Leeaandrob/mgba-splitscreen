@@ -7,6 +7,83 @@
 #define M_SCRIPT_LUA_H
 #include <mgba/script/context.h>
 
+CXX_GUARD_START
+
 extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
+
+/* Family Mode script quota.
+ *
+ * This fork (mgba-splitscreen) bounds every Lua engine context:
+ *
+ *  - Memory: a custom allocator is installed via lua_newstate(), so every
+ *    Lua-side allocation (strings, tables, stacks, userdata; including the
+ *    luaL_openlibs() baseline) is tracked. A configurable byte cap denies
+ *    growth beyond it while keeping the old block valid (realloc contract).
+ *    Allocations made by the C runtime outside the Lua allocator
+ *    (struct mScriptValue, mScriptString, adapter tables) are NOT counted.
+ *
+ *  - CPU: a LUA_MASKCOUNT hook (mSCRIPT_LUA_HOOK_INTERVAL instructions)
+ *    approximates executed VM instructions. The budget is reset at every
+ *    external (host-initiated) invocation and shared by nested invocations.
+ *    When the budget is exhausted a sticky flag is set and a unique-marker
+ *    error "MGS_QUOTA: instruction limit exceeded" is raised. The engine
+ *    replaces pcall/xpcall/coroutine.resume/coroutine.wrap with C wrappers
+ *    that re-raise a quota error instead of letting script code catch it
+ *    and loop, and installs the same count hook on every new coroutine
+ *    thread. C functions run between VM instructions are not counted; a
+ *    tight loop inside a single C function is bounded only by memory/heap.
+ *
+ * Both limits are per engine context; 0 disables a limit. Defaults are
+ * finite and generous (see the two macros below) so unmodified hosts get
+ * containment; hosts can raise, lower, or remove them via
+ * mScriptEngineLuaSetQuota().
+ */
+
+/* Approximate instructions counted per count-hook firing. The quota is
+ * enforced with this granularity. */
+#define mSCRIPT_LUA_HOOK_INTERVAL 10000
+
+/* Engine defaults: finite and generous. 5M VM instructions per external
+ * invocation is far beyond any reasonable per-frame script; 32 MiB of
+ * Lua heap is orders of magnitude above the openlibs() baseline. */
+#define mSCRIPT_LUA_DEFAULT_INSTRUCTION_LIMIT 5000000ULL
+#define mSCRIPT_LUA_DEFAULT_MEMORY_LIMIT (32u * 1024u * 1024u)
+
+/* Classification of the most recent error surfaced at an invocation or
+ * load boundary. Quota errors carry the unique marker "MGS_QUOTA:". */
+enum mScriptLuaError {
+	mSCRIPT_LUA_ERROR_NONE = 0,
+	mSCRIPT_LUA_ERROR_QUOTA_INSTRUCTIONS = 1,
+	mSCRIPT_LUA_ERROR_QUOTA_MEMORY = 2,
+	mSCRIPT_LUA_ERROR_MEMORY = 3,
+	mSCRIPT_LUA_ERROR_RUNTIME = 4,
+	mSCRIPT_LUA_ERROR_SYNTAX = 5,
+	mSCRIPT_LUA_ERROR_OTHER = 6
+};
+
+struct mScriptLuaStats {
+	uint64_t instructionLimit; /* 0 = unlimited */
+	uint64_t instructionLast;  /* approx. instructions in the last completed external invocation */
+	size_t memoryLimit;        /* 0 = unlimited */
+	size_t memoryUsed;         /* bytes currently held by Lua-side allocations */
+	size_t memoryPeak;         /* high-water mark of memoryUsed */
+	size_t memoryDenied;       /* allocations rejected by the memory limit */
+	uint64_t errorCount;       /* errors surfaced at load/invoke boundaries */
+	uint64_t quotaErrorCount;  /* external invocations/loads that ended in a quota error */
+	uint64_t suppressedLogs;   /* consecutive identical error logs suppressed */
+	int lastErrorCode;         /* enum mScriptLuaError of the last recorded error */
+};
+
+/* Configure the quota of a Lua engine context. Takes the mScriptEngineContext
+ * obtained from the context's engine table (key "lua"); does not expose
+ * lua_State. instructionLimit/memoryLimit 0 = unlimited. Changing limits
+ * re-arms the count hook on the main thread; already-running coroutine
+ * threads keep their hook (the limit value itself is re-read every firing). */
+void mScriptEngineLuaSetQuota(struct mScriptEngineContext* context, uint64_t instructionLimit, size_t memoryLimit);
+
+/* Snapshot of quota and error statistics. */
+void mScriptEngineLuaGetStats(struct mScriptEngineContext* context, struct mScriptLuaStats* stats);
+
+CXX_GUARD_END
 
 #endif

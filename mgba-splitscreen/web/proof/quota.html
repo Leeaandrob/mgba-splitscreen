@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Family Mode Lua quota proof running</title>
+<pre id="result">Running synthetic Lua quota proof…</pre>
+<script src="../mgba-splitscreen-web.js"></script>
+<script type="module">
+  import { runQuotaProof } from './quota-proof.mjs';
+  try {
+    const source = await (await fetch('./synthetic.lua')).text();
+    const Module = await MgbaSplitScreenWasm();
+    const result = await runQuotaProof(Module, source);
+    window.__proofResult = result;
+    document.title = 'Lua quota proof passed';
+    document.getElementById('result').textContent = JSON.stringify(result, null, 2);
+  } catch (error) {
+    window.__proofError = String(error?.stack || error);
+    document.title = 'Lua quota proof failed';
+    document.getElementById('result').textContent = window.__proofError;
+  }
+</script>

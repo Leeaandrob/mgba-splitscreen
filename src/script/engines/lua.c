@@ -358,6 +358,23 @@ struct mScriptEngineContextLua {
 	int func;
 	int require;
 	char* lastError;
+	/* Family Mode quota state (see include/mgba/internal/script/lua.h) */
+	uint64_t instructionLimit; /* 0 = unlimited */
+	uint64_t instructionCount; /* approx. instructions in the current external invocation */
+	uint64_t instructionLast;  /* approx. instructions in the last completed external invocation */
+	size_t memoryLimit;        /* 0 = unlimited */
+	size_t memoryUsed;
+	size_t memoryPeak;
+	size_t memoryDenied;       /* allocations rejected by the cap */
+	uint64_t errorCount;
+	uint64_t quotaErrorCount;
+	uint64_t suppressedLogs;
+	char* lastLoggedError;     /* previous error message, for consecutive-duplicate suppression */
+	int lastErrorCode;
+	bool quotaExceeded;        /* sticky within an external invocation */
+	bool memQuotaExceeded;     /* an allocation was denied by the cap in this invocation */
+	bool quotaCounted;         /* this invocation's quota error was already counted */
+	int invokeDepth;           /* _luaInvoke nesting depth (0 = external invocation) */
 };
 
 struct mScriptEngineContextLuaRef {
@@ -400,6 +417,285 @@ static const luaL_Reg _mSTList[] = {
 	{ NULL, NULL }
 };
 
+/* ---- Family Mode quota machinery ----
+ * Allocator, instruction-budget hook and anti-bypass wrappers. The Lua
+ * state is created with lua_newstate(_luaQuotaAlloc, ctx) so all Lua-side
+ * allocations are tracked and capped; a count hook approximates executed
+ * VM instructions per external invocation; pcall/xpcall/coroutine wrappers
+ * make a quota error uncatchable so scripts cannot loop through it. */
+
+static void* _luaQuotaAlloc(void* ud, void* ptr, size_t osize, size_t nsize) {
+	struct mScriptEngineContextLua* luaContext = ud;
+	if (nsize == 0) {
+		/* free(ptr) (ptr may be NULL, which is a no-op). osize is the real
+		 * block size when ptr != NULL. */
+		if (ptr) {
+			if (luaContext->memoryUsed >= osize) {
+				luaContext->memoryUsed -= osize;
+			} else {
+				luaContext->memoryUsed = 0; /* accounting bug guard; should not happen */
+			}
+			free(ptr);
+		}
+		return NULL;
+	}
+	size_t growth; /* bytes the request adds, for the cap check */
+	int64_t delta; /* signed change, for accounting */
+	if (ptr) {
+		/* realloc: osize is the real old block size */
+		if (nsize > osize) {
+			growth = nsize - osize;
+			delta = (int64_t) growth;
+		} else {
+			growth = 0;
+			delta = -(int64_t) (osize - nsize);
+		}
+	} else {
+		/* new allocation: osize is a type tag, NOT a size */
+		growth = nsize;
+		delta = (int64_t) nsize;
+	}
+	if (luaContext->memoryLimit) {
+		/* Overflow-safe room computation: memoryUsed only ever grows through
+		 * this path, so the invariant memoryUsed <= memoryLimit holds unless
+		 * a limit was lowered below current usage, in which case room = 0
+		 * and only shrinking is allowed. */
+		size_t room = luaContext->memoryUsed <= luaContext->memoryLimit ?
+			luaContext->memoryLimit - luaContext->memoryUsed : 0;
+		if (growth > room) {
+			++luaContext->memoryDenied;
+			luaContext->memQuotaExceeded = true;
+			/* Returning NULL denies the request; for a realloc the old block
+			 * remains valid, which is the lua_Alloc contract. */
+			return NULL;
+		}
+	}
+	void* nptr = ptr ? realloc(ptr, nsize) : malloc(nsize);
+	if (!nptr) {
+		/* Real allocation failure (not a quota denial): old block untouched */
+		return NULL;
+	}
+	if (delta >= 0) {
+		luaContext->memoryUsed += (size_t) delta;
+	} else if (luaContext->memoryUsed >= (size_t) -delta) {
+		luaContext->memoryUsed -= (size_t) -delta;
+	}
+	if (luaContext->memoryUsed > luaContext->memoryPeak) {
+		luaContext->memoryPeak = luaContext->memoryUsed;
+	}
+	return nptr;
+}
+
+static void _luaQuotaHook(lua_State* lua, lua_Debug* ar) {
+	UNUSED(ar);
+	/* The registry is shared by every thread of one lua_State, so hooks on
+	 * coroutine threads find the engine context through the same key. */
+	lua_pushliteral(lua, "mQCtx");
+	lua_rawget(lua, LUA_REGISTRYINDEX);
+	if (lua_type(lua, -1) != LUA_TLIGHTUSERDATA) {
+		lua_pop(lua, 1);
+		return; /* cannot happen (key is permanent); defensive */
+	}
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, -1);
+	lua_pop(lua, 1);
+	/* Approximation: the count hook fires every mSCRIPT_LUA_HOOK_INTERVAL VM
+	 * instructions of the current thread. C functions are not counted. */
+	luaContext->instructionCount += mSCRIPT_LUA_HOOK_INTERVAL;
+	if (luaContext->instructionLimit && luaContext->instructionCount >= luaContext->instructionLimit) {
+		luaContext->quotaExceeded = true;
+		luaL_error(lua, "MGS_QUOTA: instruction limit exceeded");
+	}
+}
+
+static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_State* co) {
+	if (luaContext->instructionLimit && co) {
+		/* Lua 5.4's lua_newthread already inherits hooks from the creating
+		 * thread; setting it explicitly keeps the guarantee independent of
+		 * inheritance details and keeps the interval in sync. */
+		lua_sethook(co, _luaQuotaHook, LUA_MASKCOUNT, mSCRIPT_LUA_HOOK_INTERVAL);
+	}
+}
+
+#define _LUAQ_ORIG_PCALL "mQuotaOrigPcall"
+#define _LUAQ_ORIG_XPCALL "mQuotaOrigXpcall"
+#define _LUAQ_ORIG_CO_CREATE "mQuotaOrigCoCreate"
+#define _LUAQ_ORIG_CO_RESUME "mQuotaOrigCoResume"
+
+/* All four wrappers delegate to the stashed originals from the registry, so
+ * pass-through behavior (arguments, returns, error messages) is identical
+ * whenever the quota has not been exceeded. Only when the invocation's
+ * sticky quota flag is set does a caught error get re-raised, which makes a
+ * MGS_QUOTA error uncatchable by script code. The originals are reachable
+ * only from C (the registry); on the web bridge the debug library is absent,
+ * so scripts cannot dig them out. */
+
+static int _luaQuotaPcall(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	luaL_checkany(lua, 1);
+	lua_getfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_PCALL);
+	lua_insert(lua, 1);
+	lua_call(lua, lua_gettop(lua) - 1, LUA_MULTRET);
+	if (!lua_toboolean(lua, 1) && luaContext->quotaExceeded) {
+		return lua_error(lua); /* error object on top: re-raise unchanged */
+	}
+	return lua_gettop(lua);
+}
+
+static int _luaQuotaXpcall(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	luaL_checkany(lua, 1);
+	lua_getfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_XPCALL);
+	lua_insert(lua, 1);
+	lua_call(lua, lua_gettop(lua) - 1, LUA_MULTRET);
+	if (!lua_toboolean(lua, 1) && luaContext->quotaExceeded) {
+		return lua_error(lua);
+	}
+	return lua_gettop(lua);
+}
+
+static int _luaQuotaCoResume(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	lua_getfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_CO_RESUME);
+	lua_insert(lua, 1);
+	lua_call(lua, lua_gettop(lua) - 1, LUA_MULTRET);
+	if (!lua_toboolean(lua, 1) && luaContext->quotaExceeded) {
+		return lua_error(lua);
+	}
+	return lua_gettop(lua);
+}
+
+static int _luaQuotaCoCreate(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	lua_getfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_CO_CREATE);
+	lua_insert(lua, 1);
+	lua_call(lua, lua_gettop(lua) - 1, 1);
+	if (lua_isthread(lua, -1)) {
+		_luaQuotaHookThread(luaContext, lua_tothread(lua, -1));
+	}
+	return 1;
+}
+
+#if LUA_VERSION_NUM >= 504
+static int _luaQuotaAuxresume(lua_State* lua, lua_State* co, int narg) {
+	int status, nres;
+	if (!lua_checkstack(co, narg)) {
+		lua_pushliteral(lua, "too many arguments to resume");
+		return -1;
+	}
+	lua_xmove(lua, co, narg);
+	status = lua_resume(co, lua, narg, &nres);
+	if (status == LUA_OK || status == LUA_YIELD) {
+		if (!lua_checkstack(lua, nres + 1)) {
+			lua_pop(co, nres);
+			lua_pushliteral(lua, "too many results to resume");
+			return -1;
+		}
+		lua_xmove(co, lua, nres);
+		return nres;
+	} else {
+		lua_xmove(co, lua, 1);
+		return -1;
+	}
+}
+#endif
+
+static int _luaQuotaAuxwrap(lua_State* lua) {
+#if LUA_VERSION_NUM >= 504
+	/* Mirrors lcorolib's luaB_auxwrap: a coroutine error is re-raised (never
+	 * returned), which is exactly what carries MGS_QUOTA out of a wrapped
+	 * coroutine. */
+	lua_State* co = lua_tothread(lua, lua_upvalueindex(2));
+	int r = _luaQuotaAuxresume(lua, co, lua_gettop(lua));
+	if (r < 0) {
+		int stat = lua_status(co);
+		if (stat != LUA_OK && stat != LUA_YIELD) {
+			lua_closethread(co, lua);
+			lua_xmove(co, lua, 1);
+		}
+		if (stat != LUA_ERRMEM && lua_type(lua, -1) == LUA_TSTRING) {
+			luaL_where(lua, 1);
+			lua_insert(lua, -2);
+			lua_concat(lua, 2);
+		}
+		return lua_error(lua);
+	}
+	return r;
+#else
+	/* Lua 5.1-5.3: drive the thread through the stashed original resume and
+	 * re-raise its error object (native wrap semantics; position info may
+	 * differ slightly from stock wrap). */
+	lua_getfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_CO_RESUME);
+	lua_insert(lua, 1);
+	lua_pushvalue(lua, lua_upvalueindex(2));
+	lua_insert(lua, 2);
+	lua_call(lua, lua_gettop(lua) - 1, LUA_MULTRET);
+	if (!lua_toboolean(lua, 1)) {
+		return lua_error(lua);
+	}
+	lua_remove(lua, 1);
+	return lua_gettop(lua);
+#endif
+}
+
+static int _luaQuotaCoWrap(lua_State* lua) {
+	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
+	luaL_checktype(lua, 1, LUA_TFUNCTION);
+	/* Mirrors lcorolib's cowrap (cocreate + auxwrap closure), but the
+	 * thread explicitly carries the quota count hook. */
+	lua_newthread(lua);
+	if (lua_isthread(lua, -1)) {
+		_luaQuotaHookThread(luaContext, lua_tothread(lua, -1));
+	}
+	lua_pushvalue(lua, 1);
+	lua_xmove(lua, lua_tothread(lua, -2), 1);
+	lua_pushlightuserdata(lua, luaContext);
+	lua_pushvalue(lua, -2);
+	lua_pushcclosure(lua, _luaQuotaAuxwrap, 2);
+	return 1;
+}
+
+static void _luaQuotaInstallWrappers(struct mScriptEngineContextLua* luaContext) {
+	lua_State* lua = luaContext->lua;
+	/* Stash the originals in the registry before replacing the globals. */
+	lua_getglobal(lua, "pcall");
+	lua_setfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_PCALL);
+	lua_getglobal(lua, "xpcall");
+	lua_setfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_XPCALL);
+
+	lua_getglobal(lua, "coroutine");
+	if (lua_istable(lua, -1)) {
+		lua_getfield(lua, -1, "create");
+		lua_setfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_CO_CREATE);
+		lua_getfield(lua, -1, "resume");
+		lua_setfield(lua, LUA_REGISTRYINDEX, _LUAQ_ORIG_CO_RESUME);
+	}
+	lua_pop(lua, 1);
+
+	lua_pushlightuserdata(lua, luaContext);
+	lua_pushcclosure(lua, _luaQuotaPcall, 1);
+	lua_setglobal(lua, "pcall");
+
+	lua_pushlightuserdata(lua, luaContext);
+	lua_pushcclosure(lua, _luaQuotaXpcall, 1);
+	lua_setglobal(lua, "xpcall");
+
+	lua_getglobal(lua, "coroutine");
+	if (lua_istable(lua, -1)) {
+		lua_pushlightuserdata(lua, luaContext);
+		lua_pushcclosure(lua, _luaQuotaCoResume, 1);
+		lua_setfield(lua, -2, "resume");
+
+		lua_pushlightuserdata(lua, luaContext);
+		lua_pushcclosure(lua, _luaQuotaCoCreate, 1);
+		lua_setfield(lua, -2, "create");
+
+		lua_pushlightuserdata(lua, luaContext);
+		lua_pushcclosure(lua, _luaQuotaCoWrap, 1);
+		lua_setfield(lua, -2, "wrap");
+	}
+	lua_pop(lua, 1);
+}
+
 struct mScriptEngineContext* _luaCreate(struct mScriptEngine2* engine, struct mScriptContext* context) {
 	struct mScriptEngineContextLua* luaContext = calloc(1, sizeof(*luaContext));
 	luaContext->d = (struct mScriptEngineContext) {
@@ -414,10 +710,28 @@ struct mScriptEngineContext* _luaCreate(struct mScriptEngine2* engine, struct mS
 		.run = _luaRun,
 		.getError = _luaGetError
 	};
-	luaContext->lua = luaL_newstate();
+	/* Family Mode defaults: finite and generous (see lua.h). Must be set
+	 * before lua_newstate, which allocates through _luaQuotaAlloc. */
+	luaContext->instructionLimit = mSCRIPT_LUA_DEFAULT_INSTRUCTION_LIMIT;
+	luaContext->memoryLimit = mSCRIPT_LUA_DEFAULT_MEMORY_LIMIT;
+	luaContext->lua = lua_newstate(_luaQuotaAlloc, luaContext);
+	if (!luaContext->lua) {
+		free(luaContext);
+		return NULL;
+	}
 	luaContext->func = -1;
 
 	luaL_openlibs(luaContext->lua);
+
+	/* Permanent registry key so quota hooks on any thread (including
+	 * coroutines) can find the engine context. */
+	lua_pushliteral(luaContext->lua, "mQCtx");
+	lua_pushlightuserdata(luaContext->lua, luaContext);
+	lua_rawset(luaContext->lua, LUA_REGISTRYINDEX);
+
+	/* Replace pcall/xpcall/coroutine.resume/create/wrap with quota-aware
+	 * wrappers before any script (or socket prelude) code can run. */
+	_luaQuotaInstallWrappers(luaContext);
 
 	_luaNewMetatable(luaContext->lua, "mSTStruct", _mSTStruct);
 	_luaNewMetatable(luaContext->lua, "mSTTable", _mSTTable);
@@ -441,6 +755,14 @@ struct mScriptEngineContext* _luaCreate(struct mScriptEngine2* engine, struct mS
 	lua_pushliteral(luaContext->lua, "warn");
 	lua_pushcclosure(luaContext->lua, _luaPrintShim, 1);
 	lua_setglobal(luaContext->lua, "warn");
+
+	/* Count hook on the main thread; coroutine threads get theirs in
+	 * _luaQuotaCoCreate/_luaQuotaCoWrap (and by lua_newthread inheritance
+	 * in Lua 5.4). Must be armed before any VM code runs (the socket
+	 * prelude below executes Lua). */
+	if (luaContext->instructionLimit) {
+		lua_sethook(luaContext->lua, _luaQuotaHook, LUA_MASKCOUNT, mSCRIPT_LUA_HOOK_INTERVAL);
+	}
 
 	HashTableInit(&luaContext->d.docroot, 0, (void (*)(void*)) mScriptValueDeref);
 
@@ -510,6 +832,10 @@ void _luaDestroy(struct mScriptEngineContext* ctx) {
 	if (luaContext->lastError) {
 		free(luaContext->lastError);
 		luaContext->lastError = NULL;
+	}
+	if (luaContext->lastLoggedError) {
+		free(luaContext->lastLoggedError);
+		luaContext->lastLoggedError = NULL;
 	}
 	if (luaContext->func > 0) {
 		luaL_unref(luaContext->lua, LUA_REGISTRYINDEX, luaContext->func);
@@ -922,6 +1248,18 @@ static const char* _reader(lua_State* lua, void* context, size_t* size) {
 }
 
 void _luaError(struct mScriptEngineContextLua* luaContext) {
+	if (!luaContext->lastError) {
+		return;
+	}
+	if (luaContext->lastLoggedError && strcmp(luaContext->lastLoggedError, luaContext->lastError) == 0) {
+		/* Consecutive identical errors are reported once (a looping callback
+		 * that fails the same way every frame would otherwise spam the log);
+		 * errorCount still tracks every occurrence. */
+		++luaContext->suppressedLogs;
+		return;
+	}
+	free(luaContext->lastLoggedError);
+	luaContext->lastLoggedError = strdup(luaContext->lastError);
 	struct mScriptValue* console = mScriptContextGetGlobal(luaContext->d.context, "console");
 	struct mScriptValue error = {0};
 	bool ok = false;
@@ -945,15 +1283,68 @@ void _luaError(struct mScriptEngineContextLua* luaContext) {
 	}
 }
 
+/* Record an error surfaced at a load or invocation boundary: capture the
+ * message (normalizing quota errors to carry the MGS_QUOTA marker), clear
+ * the error object off the stack, classify, count, and log (with
+ * consecutive-duplicate suppression). Every non-LUA_OK status passes
+ * through here; previously LUA_ERRMEM and friends leaked the error object
+ * on the Lua stack and recorded nothing. */
+static void _luaRecordError(struct mScriptEngineContextLua* luaContext, int status) {
+	const char* msg = NULL;
+	char quotaBuffer[96];
+	int code;
+	bool quota = false;
+	if (status == LUA_ERRMEM) {
+		if (luaContext->memQuotaExceeded) {
+			snprintf(quotaBuffer, sizeof(quotaBuffer), "MGS_QUOTA: memory limit exceeded (%zu bytes)", (size_t) luaContext->memoryLimit);
+			msg = quotaBuffer;
+			code = mSCRIPT_LUA_ERROR_QUOTA_MEMORY;
+			quota = true;
+		} else {
+			msg = "not enough memory";
+			code = mSCRIPT_LUA_ERROR_MEMORY;
+		}
+	} else if (luaContext->quotaExceeded) {
+		/* lua_tostring below keeps Lua's message, which already contains
+		 * the MGS_QUOTA marker (plus position info). */
+		code = mSCRIPT_LUA_ERROR_QUOTA_INSTRUCTIONS;
+		quota = true;
+	} else if (status == LUA_ERRSYNTAX) {
+		code = mSCRIPT_LUA_ERROR_SYNTAX;
+	} else {
+		code = mSCRIPT_LUA_ERROR_RUNTIME;
+	}
+	if (!msg) {
+		msg = lua_tostring(luaContext->lua, -1);
+		if (!msg) {
+			msg = "unknown error (non-string error object)";
+		}
+	}
+	free(luaContext->lastError);
+	luaContext->lastError = strdup(msg);
+	luaContext->lastErrorCode = code;
+	++luaContext->errorCount;
+	if (quota && !luaContext->quotaCounted) {
+		/* One quota error per external invocation/load: a quota error that
+		 * cascades through nested invocations is counted once. */
+		++luaContext->quotaErrorCount;
+		luaContext->quotaCounted = true;
+	}
+	lua_pop(luaContext->lua, 1);
+	_luaError(luaContext);
+}
+
 bool _luaLoad(struct mScriptEngineContext* ctx, const char* filename, struct VFile* vf) {
 	struct mScriptEngineContextLua* luaContext = (struct mScriptEngineContextLua*) ctx;
 	struct mScriptEngineLuaReader data = {
 		.vf = vf
 	};
-	if (luaContext->lastError) {
-		free(luaContext->lastError);
-		luaContext->lastError = NULL;
-	}
+	/* A load is an external operation: reset the sticky quota flags so a
+	 * compile error classifies cleanly (the last error message persists
+	 * for inspection; see mgs_script_copy_last_error). */
+	luaContext->quotaExceeded = false;
+	luaContext->memQuotaExceeded = false;
+	luaContext->quotaCounted = false;
 	char name[PATH_MAX + 1];
 	char dirname[PATH_MAX];
 	name[0] = '\0';
@@ -1040,12 +1431,8 @@ bool _luaLoad(struct mScriptEngineContext* ctx, const char* filename, struct VFi
 #endif
 		luaContext->func = luaL_ref(luaContext->lua, LUA_REGISTRYINDEX);
 		return true;
-	case LUA_ERRSYNTAX:
-		luaContext->lastError = strdup(lua_tostring(luaContext->lua, -1));
-		lua_pop(luaContext->lua, 1);
-		_luaError(luaContext);
-		break;
 	default:
+		_luaRecordError(luaContext, ret);
 		break;
 	}
 	return false;
@@ -1182,39 +1569,57 @@ bool _luaInvoke(struct mScriptEngineContextLua* luaContext, struct mScriptFrame*
 		nargs = mScriptListSize(&frame->stack);
 	}
 
-	if (luaContext->lastError) {
-		free(luaContext->lastError);
-		luaContext->lastError = NULL;
-	}
-
 	if (!mScriptContextActivate(luaContext->d.context)) {
 		return false;
 	}
 
+	/* Family Mode quota: the instruction budget is per external
+	 * (host-initiated) invocation; nested invocations through mSTLuaFunc
+	 * thunks share the outer budget (save/restore is implicit: the hook
+	 * counters live on the engine context, only the reset is gated on
+	 * depth 0). */
+	bool external = luaContext->invokeDepth == 0;
+	if (external) {
+		luaContext->instructionCount = 0;
+		luaContext->quotaExceeded = false;
+		luaContext->memQuotaExceeded = false;
+		luaContext->quotaCounted = false;
+	}
+	++luaContext->invokeDepth;
+
+	bool invokeOk = true;
 	if (frame) {
 		if (!_luaPushFrame(luaContext, luaContext->lua, &frame->stack)) {
-			mScriptContextDeactivate(luaContext->d.context);
-			return false;
+			invokeOk = false;
+		} else {
+			mScriptListClear(&frame->stack);
 		}
-		mScriptListClear(&frame->stack);
 	}
 
-	lua_pushliteral(luaContext->lua, "mCtx");
-	lua_pushlightuserdata(luaContext->lua, luaContext);
-	lua_rawset(luaContext->lua, LUA_REGISTRYINDEX);
-	int ret = lua_pcall(luaContext->lua, nargs, LUA_MULTRET, 0);
-	lua_pushliteral(luaContext->lua, "mCtx");
-	lua_pushnil(luaContext->lua);
-	lua_rawset(luaContext->lua, LUA_REGISTRYINDEX);
+	if (invokeOk) {
+		lua_pushliteral(luaContext->lua, "mCtx");
+		lua_pushlightuserdata(luaContext->lua, luaContext);
+		lua_rawset(luaContext->lua, LUA_REGISTRYINDEX);
+		int ret = lua_pcall(luaContext->lua, nargs, LUA_MULTRET, 0);
+		lua_pushliteral(luaContext->lua, "mCtx");
+		lua_pushnil(luaContext->lua);
+		lua_rawset(luaContext->lua, LUA_REGISTRYINDEX);
 
-	if (ret == LUA_ERRRUN) {
-		luaContext->lastError = strdup(lua_tostring(luaContext->lua, -1));
-		lua_pop(luaContext->lua, 1);
-
-		_luaError(luaContext);
+		if (ret != LUA_OK) {
+			/* Every error status is captured, counted, classified and
+			 * cleaned off the stack (previously only LUA_ERRRUN was, and
+			 * e.g. LUA_ERRMEM left the error object behind). */
+			_luaRecordError(luaContext, ret);
+			invokeOk = false;
+		}
 	}
+
+	if (external) {
+		luaContext->instructionLast = luaContext->instructionCount;
+	}
+	--luaContext->invokeDepth;
 	mScriptContextDeactivate(luaContext->d.context);
-	if (ret) {
+	if (!invokeOk) {
 		return false;
 	}
 
@@ -1673,4 +2078,44 @@ static int _luaPrintShim(lua_State* lua) {
 	lua_concat(lua, n + 1);
 	lua_call(lua, 2, 0);
 	return 0;
+}
+
+/* ---- Family Mode quota public API (see include/mgba/internal/script/lua.h) ---- */
+
+void mScriptEngineLuaSetQuota(struct mScriptEngineContext* ctx, uint64_t instructionLimit, size_t memoryLimit) {
+	if (!ctx || ctx->engine != mSCRIPT_ENGINE_LUA) {
+		return;
+	}
+	struct mScriptEngineContextLua* luaContext = (struct mScriptEngineContextLua*) ctx;
+	luaContext->instructionLimit = instructionLimit;
+	luaContext->memoryLimit = memoryLimit;
+	if (instructionLimit) {
+		lua_sethook(luaContext->lua, _luaQuotaHook, LUA_MASKCOUNT, mSCRIPT_LUA_HOOK_INTERVAL);
+	} else {
+		lua_sethook(luaContext->lua, NULL, 0, 0);
+	}
+	/* Coroutine threads already created keep the hook they were created
+	 * with; the limit value is re-read on every hook firing, so for them
+	 * only the (tiny) count-hook overhead remains. */
+}
+
+void mScriptEngineLuaGetStats(struct mScriptEngineContext* ctx, struct mScriptLuaStats* stats) {
+	if (!stats) {
+		return;
+	}
+	if (!ctx || ctx->engine != mSCRIPT_ENGINE_LUA) {
+		memset(stats, 0, sizeof(*stats));
+		return;
+	}
+	struct mScriptEngineContextLua* luaContext = (struct mScriptEngineContextLua*) ctx;
+	stats->instructionLimit = luaContext->instructionLimit;
+	stats->instructionLast = luaContext->instructionLast;
+	stats->memoryLimit = luaContext->memoryLimit;
+	stats->memoryUsed = luaContext->memoryUsed;
+	stats->memoryPeak = luaContext->memoryPeak;
+	stats->memoryDenied = luaContext->memoryDenied;
+	stats->errorCount = luaContext->errorCount;
+	stats->quotaErrorCount = luaContext->quotaErrorCount;
+	stats->suppressedLogs = luaContext->suppressedLogs;
+	stats->lastErrorCode = luaContext->lastErrorCode;
 }
