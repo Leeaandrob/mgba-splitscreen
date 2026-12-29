@@ -48,7 +48,11 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    computed by parsing the pattern into items. Every time a run of
  *    quantified items that can all consume a byte is CLOSED by a failing
  *    suffix (a mandatory item or '+' that cannot consume it, %b, a
- *    backreference, '$', or the end-of-pattern flush with a mandatory
+ *    backreference, a %f frontier — FIX5: the zero-width assertion fails
+ *    at almost every partition endpoint, so a segment closed only by a
+ *    frontier is dangerous exactly like one closed by a failing literal;
+ *    a leading frontier like %f[%a]%a+ keeps its trailing segment
+ *    linear — '$', or the end-of-pattern flush with a mandatory
  *    item still following), that closing registers one dangerous-segment
  *    INSTANCE — snapshots of one segment seen from several bytes dedup
  *    into one instance, sequential closings do NOT (a repeated (a*a*c)
@@ -64,10 +68,26 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    (bitmap, count) shape (at most 8; the 9th saturates) and the
  *    instance list is capped (1024; beyond saturates) — a conservative
  *    worst case, so some fast
- *    legitimate calls are rejected too; plain find charges the literal
- *    scan shape; gmatch charges base at creation and every iterator step
- *    through a wrapper closure (iterators created while no limit is armed
- *    are analyzed lazily at their first iteration under an armed limit);
+ *    legitimate calls are rejected too. FIX5: every analysis path also
+ *    charges #pattern*64 for the estimator's own CPU (parse plus the
+ *    O(items x 256) segment scan), pre-checked BEFORE the analysis runs
+ *    so a budget that cannot pay for the estimator never burns it:
+ *    the find/match/gsub pre-charge, gmatch creation (charged there,
+ *    not deferred to the first iteration — creating iterators in a
+ *    loop must pay), and the lazy first-armed-iteration of iterators
+ *    created while no limit was armed; the segment scan's bitmap work
+ *    is generation-tracked (an all-ones charset item performs no AND,
+ *    an unchanged intersection performs no snapshot copy) with
+ *    unchanged semantics. Plain find charges the literal-scan shape
+ *    F*#needle/16 (F = subject bytes matching the needle's first
+ *    byte; no width cap — FIX5 removed the old min(#needle,64): the
+ *    literal matcher compares up to the WHOLE needle at every
+ *    candidate start, a conservative worst case that can reject a
+ *    long needle which would actually match with a modest F); gmatch
+ *    charges base + the analysis charge at creation and every iterator
+ *    step through a wrapper closure (iterators created while no limit
+ *    is armed are analyzed lazily at their first iteration under an
+ *    armed limit);
  *    patterns over 16384 bytes are rejected
  *    while a limit is armed), string.format (format + string arguments +
  *    widest parsed width/precision, /16), string.byte (range/4),
