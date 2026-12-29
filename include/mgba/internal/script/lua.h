@@ -85,18 +85,24 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    pattern, not just quantifier-free ones — a can-empty quantifier
  *    prefix (b*) plus a long literal run escaped the old qmax==0 gate
  *    while every start recursively compared the literal items (2.85 s
- *    per frame measured); the charge is F * #pattern (FIX6 charged
+ *    per frame measured); the charge is F * W (FIX6 charged
  *    /4, which a shape scaled to the budget escaped at 120-177 ms
  *    per frame / 1469 ms at load; FIX7 charges /1 — ~1 recursive
  *    item step per unit, so a fitting charge buys ~28 ms in a frame
- *    and ~285 ms at load, inside both deadlines; plain find keeps
+ *    and ~285 ms at load, inside both deadlines; FIX8 widens the
+ *    width to W = #pattern + the bounded (maximum) capture length of
+ *    every backreference item — a repeated backreference re-matches
+ *    its whole capture at every start, expanding the per-attempt
+ *    compare width beyond the pattern bytes, which the probe
+ *    "("..a^295..")"..("%1"):rep(147).."b" over a^80000 exploited at
+ *    1124 ms at load; plain find keeps
  *    F*#needle/16, lmemfind being genuinely faster per compare)
  *    where F counts the subject bytes of the GATE
  *    item — the first mandatory CHAR item (quant 0 or '+') after
  *    skipping leading captures, %f frontiers and can-empty quantified
  *    CHAR items, which match empty and cannot gate candidate starts;
  *    a leading blocker (%b/backref/'$') or no gate item leaves F = the
- *    whole subject; anchored patterns keep the #pattern/16 floor;
+ *    whole subject; anchored patterns keep the W/16 floor;
  *    (2) the effective subject of a pattern call is capped at 1 MiB
  *    — over the cap find/match/gsub, gmatch creation and a lazy gmatch
  *    iteration are rejected with the quota work error BEFORE any

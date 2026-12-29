@@ -828,7 +828,7 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * charge because the old per-byte peak/dedup collapsed the six
  * identical sequential segments into one ~546-attempt term). The term
  * also carries the literal-scan shape of the pattern's gate item (see
- * below, FIX6) — max'd with the segment term, never added.
+ * below, FIX6/FIX8) — max'd with the segment term, never added.
  *
  * The term from instances: one cached subject scan per DISTINCT
  * (bitmap, count) shape computes runSum — the sum over every subject
@@ -862,13 +862,21 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * prefix escaped — "b*" .. a^5000 .. "b" over a^100000 closed only
  * its tiny b* segment (runSum 0 over an all-'a' subject) while every
  * start recursively compared ~5000 literal items, 2.85 s per frame /
- * 11.4 s at load): literalTerm = F * plenEff where F = subject
+ * 11.4 s at load): literalTerm = F * W where F = subject
  * bytes in the charset of the GATE item — the first MANDATORY CHAR
  * item (quant 0 or '+') after skipping leading captures, %f frontiers
  * and can-empty quantified CHAR items ('*', '-', '?'), which match
  * empty and so do not gate candidate starts; a leading blocker (%b,
  * backreference, '$') or no gate item at all means every start is a
- * candidate and F = nEff. FIX6 charged this term at /4, which
+ * candidate and F = nEff. W (FIX8) = plenEff + the bounded (maximum)
+ * length of every backreference item's capture, saturating (a
+ * backreference memcmp-compares its whole capture at every start, so
+ * the pattern bytes understate the per-attempt compare width: the
+ * re-review probe "("..a^295..")"..("%1"):rep(147).."b" over a^80000
+ * has plen 592 — F*592 fits the 50M load budget — but measured
+ * 1124 ms at load; W = 592 + 147*295 = 43,957 charges F*W = 3.5e9
+ * and the precharge rejects; see _luaQExpandedWidth). FIX6 charged
+ * this term at /4, which
  * contained the probe above (125M) but not a shape SCALED TO THE
  * BUDGET: F*plen just under 4x the budget charges just under the
  * budget and then burns F*plen recursive item steps — measured
@@ -986,6 +994,18 @@ static uint64_t _luaQAnalysisCharge(size_t plenEff) {
  * candidate overflow). */
 #define _LUAQ_INST_MAX 1024
 
+/* FIX8: open-capture frame bound for the expanded-width walk. 64
+ * frames live on the C stack (the wasm stack is 1 MiB and the
+ * analyzer already uses ~32 KiB of it — 64 frames add ~1 KiB). Lua
+ * itself errors with "too many captures" past 32 total captures
+ * (LUA_MAXCAPTURES in lstrlib), so no legitimate pattern is affected:
+ * a deeper stack is a malformed/abusive pattern. Beyond the bound the
+ * walk returns a saturated W (_LUAQ_TERM_SAT), and the saturated
+ * width makes the precharge reject with the QUOTA error before any
+ * delegation runs — stock's own "too many captures" error does NOT
+ * surface on that path. */
+#define _LUAQ_CAP_FRAMES_MAX 64
+
 /* Conversion specifiers of Lua's string.format (lstrlib's switch); a
  * parsed width/precision only counts toward the charge when the spec
  * ends in one of these. */
@@ -1005,6 +1025,10 @@ struct _luaQItem {
 	uint8_t kind;    /* _LUAQ_IT_* */
 	uint8_t quant;   /* 0 (mandatory), '*', '+', '-', '?' */
 	uint8_t bits[32]; /* 256-bit charset (kind CHAR: the bytes it consumes) */
+	uint8_t aux;     /* FIX8: _LUAQ_IT_BACKREF — the digit '1'..'9' (its
+	                 * capture number); _LUAQ_IT_CAP_OPEN — 1 for the '()'
+	                 * position capture (which consumes a capture number
+	                 * but is not a valid backref target); 0 otherwise */
 };
 
 /* FIX6 per-parse cache of %class bitsets. _luaQAddClassBits used to loop
@@ -1185,7 +1209,11 @@ static size_t _luaQParsePattern(const char* p, size_t plen, bool anchor, struct 
 		memset(&item, 0, sizeof(item));
 		if (c == '(') {
 			item.kind = _LUAQ_IT_CAP_OPEN;
-			i += (i + 1 < plen && p[i + 1] == ')') ? 2 : 1; /* '()' position capture */
+			/* FIX8: '()' is a position capture — it consumes a capture
+			 * number (numbering is by opening order) but is not a valid
+			 * backref target; aux records the shape for the width walk. */
+			item.aux = (i + 1 < plen && p[i + 1] == ')') ? 1 : 0; /* '()' position capture */
+			i += item.aux ? 2 : 1;
 		} else if (c == ')') {
 			item.kind = _LUAQ_IT_CAP_CLOSE;
 			++i;
@@ -1217,6 +1245,7 @@ static size_t _luaQParsePattern(const char* p, size_t plen, bool anchor, struct 
 				i = pos;
 			} else if (esc >= '1' && esc <= '9') {
 				item.kind = _LUAQ_IT_BACKREF;
+				item.aux = esc; /* FIX8: the digit, for the width walk */
 				*hasBackref = true;
 				i += 2;
 			} else {
@@ -1259,6 +1288,187 @@ static size_t _luaQParsePattern(const char* p, size_t plen, bool anchor, struct 
 		items[n++] = item;
 	}
 	return n;
+}
+
+/* Saturating add for the FIX8 width walk: nested capture expansion can
+ * double per level, so every length addition saturates at
+ * _LUAQ_TERM_SAT instead of overflowing uint64_t. */
+static void _luaQAddSat(uint64_t* acc, uint64_t v) {
+	if (*acc > _LUAQ_TERM_SAT - v) {
+		*acc = _LUAQ_TERM_SAT;
+	} else {
+		*acc += v;
+	}
+}
+
+/* FIX8: one open-capture frame of the expanded-width walk. `len` is
+ * the capture's bounded content length accumulated so far (saturating),
+ * `variable` marks unbounded content (a quantified item, %b, or a
+ * backreference to an unbounded/invalid target), and `slot` is the
+ * backref-record slot: 0 = none (a capture number > 9, which no %1-%9
+ * can reference), else the 1-based capture number clamped to 1..9. A
+ * '()' position capture never gets a frame at all (it pushes none —
+ * see _luaQExpandedWidth — so it can never be recorded as a backref
+ * target). */
+struct _luaQCapFrame {
+	uint64_t len;
+	bool variable;
+	uint8_t slot;
+};
+
+/* FIX8: the EXPANDED per-attempt width the literal term charges. The
+ * pattern bytes alone understate what one match attempt compares when a
+ * backreference re-matches its capture — the matcher memcmp-compares
+ * the whole captured text at every %k item, so one attempt walks
+ * plenEff item bytes PLUS the bounded (maximum) length of every
+ * backreference item's capture:
+ *
+ *   W = plenEff + sum over every backreference item of the bounded
+ *       (maximum) length of its capture, saturating at _LUAQ_TERM_SAT.
+ *
+ * (The FIX8 re-review probe: "("..a^295..")"..("%1"):rep(147).."b"
+ * over a^80000 has plen 592 — F*592 = 47.4M fits the 50M load budget —
+ * while the matcher memcmp-compares up to 295 bytes per %1 at every
+ * start, 1124 ms at load; W = 592 + 147*295 = 43,957 charges F*W =
+ * 3.5e9 and the precharge rejects before the matcher runs.)
+ *
+ * The walk is O(items) and runs ONLY when the parse saw a
+ * backreference (no-backref patterns keep W = plenEff exactly); it is
+ * covered by the plen*128 analysis charge. Bounded capture-length
+ * semantics (captures numbered by opening order, Lua semantics):
+ *  - CHAR quant 0 or '?': contributes 1 to the enclosing capture's
+ *    maximum length; quant '*', '+', '-': the enclosing capture is
+ *    VARIABLE (unbounded).
+ *  - %b: VARIABLE. %f frontier and '$': zero width.
+ *  - '()' position capture: consumes a capture number, contributes 0,
+ *    pushes NO frame (the parser consumed both parens, so no CAP_CLOSE
+ *    item follows — a pushed frame would never pop and would
+ *    desynchronize the stack), and is not a valid backref target
+ *    (stock's match_capture never matches a position capture).
+ *  - Backreference %k with capture k already CLOSED and bounded: adds
+ *    capture k's length to W and to the enclosing capture's
+ *    accumulated length (nested captures: on close the child's length
+ *    adds to the parent frame, child VARIABLE => parent VARIABLE —
+ *    ((a^25)%2) has capture1 length 50, capture2 length 25, and the
+ *    inner %2 adds 25 to W).
+ *  - %k with capture k variable, a position capture, unclosed or
+ *    unknown: adds 0 to W and marks the enclosing capture VARIABLE —
+ *    the segment model already charges variable captures (a quantified
+ *    segment closed by a backreference registers a dangerous
+ *    instance), and invalid/unfinished backrefs error cheaply in stock
+ *    Lua on first reach; the estimator delegates and fidelity keeps
+ *    stock's own "invalid capture index %N" / "unfinished capture"
+ *    error.
+ *  - Only captures 1-9 can be backref targets (%1-%9), but outer
+ *    frames still accumulate inner content; sequential captures each
+ *    get their own number. All length additions saturate.
+ * More than _LUAQ_CAP_FRAMES_MAX nested open captures saturates W
+ * outright (see the constant's comment). */
+static uint64_t _luaQExpandedWidth(const struct _luaQItem* items, size_t n, size_t plenEff) {
+	struct _luaQCapFrame frames[_LUAQ_CAP_FRAMES_MAX];
+	uint64_t closedLen[9]; /* closed-and-bounded capture lengths by 1-based number */
+	bool closedBounded[9];
+	size_t depth = 0;
+	size_t opened = 0; /* capture numbers are assigned by opening order */
+	uint64_t w = (uint64_t) plenEff;
+	int i;
+	memset(closedLen, 0, sizeof(closedLen));
+	memset(closedBounded, 0, sizeof(closedBounded));
+	for (i = 0; i < (int) n; ++i) {
+		const struct _luaQItem* it = &items[i];
+		switch (it->kind) {
+		case _LUAQ_IT_CHAR:
+			if (!depth) {
+				break; /* top level: the item's bytes are already in plenEff */
+			}
+			if (it->quant == 0 || it->quant == '?') {
+				if (!frames[depth - 1].variable) {
+					_luaQAddSat(&frames[depth - 1].len, 1);
+				}
+			} else {
+				frames[depth - 1].variable = true; /* '*' / '+' / '-': unbounded */
+			}
+			break;
+		case _LUAQ_IT_BALANCED:
+			if (depth) {
+				frames[depth - 1].variable = true; /* %b: unbounded */
+			}
+			break;
+		case _LUAQ_IT_FRONTIER:
+		case _LUAQ_IT_ANCHOR_END:
+			break; /* zero width */
+		case _LUAQ_IT_BACKREF: {
+			unsigned k = (unsigned) (it->aux - '1');
+			if (k < 9 && closedBounded[k]) {
+				_luaQAddSat(&w, closedLen[k]);
+				if (depth && !frames[depth - 1].variable) {
+					_luaQAddSat(&frames[depth - 1].len, closedLen[k]);
+				}
+			} else if (depth) {
+				/* variable / position / unclosed / unknown target: adds
+				 * 0 and marks the enclosing capture VARIABLE (see the
+				 * function comment) */
+				frames[depth - 1].variable = true;
+			}
+			break;
+		}
+		case _LUAQ_IT_CAP_OPEN: {
+			size_t number = ++opened;
+			if (it->aux) {
+				/* '()' position capture: the parser consumed BOTH
+				 * parens, so no CAP_CLOSE item ever follows — it
+				 * must push NO frame. A pushed frame here never
+				 * pops and desynchronizes the stack: the next ')'
+				 * would pop the position frame instead of the real
+				 * enclosing capture, which then never closes, and
+				 * every backreference to it would add 0 — the audit
+				 * probe ((a^295)())%1x147b escaped exactly that way
+				 * (plen 596, true W = 596 + 147*295 = 43,961,
+				 * F*W = 3,516,880,000, but the desynced walk kept
+				 * W = plen and 80,000*596 fit the 50M load budget).
+				 * It consumes a capture number (numbering is by
+				 * opening order), contributes 0, and is never a
+				 * valid backref target. */
+				break;
+			}
+			if (depth >= _LUAQ_CAP_FRAMES_MAX) {
+				return _LUAQ_TERM_SAT;
+			}
+			frames[depth].len = 0;
+			frames[depth].variable = false;
+			/* numbers > 9 cannot be referenced by %1-%9 */
+			frames[depth].slot = (number <= 9) ? (uint8_t) number : 0;
+			++depth;
+			break;
+		}
+		case _LUAQ_IT_CAP_CLOSE:
+			if (!depth) {
+				break; /* unmatched ')': delegated stock error */
+			}
+			--depth;
+			if (frames[depth].slot) {
+				if (frames[depth].variable) {
+					closedBounded[frames[depth].slot - 1] = false;
+				} else {
+					closedBounded[frames[depth].slot - 1] = true;
+					closedLen[frames[depth].slot - 1] = frames[depth].len;
+				}
+			}
+			if (depth) {
+				/* nested captures: the child's length adds to the
+				 * parent frame, child VARIABLE => parent VARIABLE */
+				if (frames[depth].variable) {
+					frames[depth - 1].variable = true;
+				} else if (!frames[depth - 1].variable) {
+					_luaQAddSat(&frames[depth - 1].len, frames[depth].len);
+				}
+			}
+			break;
+		default:
+			break;
+		}
+	}
+	return w;
 }
 
 /* C(n, k) saturated at _LUAQ_TERM_SAT. The loop keeps res an exact
@@ -2092,40 +2302,55 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 	 * ~5M steps (~28 ms) in a frame and ~50M (~285 ms) at load —
 	 * inside both deadlines, which the proof's scaled scenario y
 	 * pins (b?/b-/(b*) variants, frame and load, find/match/gsub).
+	 * FIX8 charges the EXPANDED width W instead of plenEff: a
+	 * backreference re-matches its whole capture at every start, so
+	 * the pattern bytes understate the per-attempt compare width —
+	 * the re-review probe "("..a^295..")"..("%1"):rep(147).."b" over
+	 * a^80000 has plen 592 (F*plen = 47.4M fits the 50M load budget)
+	 * while the matcher memcmp-compares up to 295 bytes per %1 at
+	 * every start, 1124 ms at load; W = plenEff + 147*295 = 43,957
+	 * charges F*W = 3.5e9 and the precharge rejects before the
+	 * matcher runs (see _luaQExpandedWidth for the bounded capture
+	 * length semantics; no-backref patterns keep W = plenEff
+	 * exactly, so every FIX7 charge is unchanged).
 	 * F = subject bytes in the GATE item's charset (the gate search
 	 * above); with no gate item every start is a candidate and
 	 * F = nEff with no scan. The candidate count stops at
-	 * fcap = remaining/plenEff + 1, so a non-overflowing f keeps
-	 * f * plenEff <= remaining + plenEff — the charge saturates
-	 * instead of overflowing (the same arithmetic guards the
-	 * plain-find branch at /16; plenEff >= 1 here because a gate
-	 * item exists). Anchored patterns (startsFactor false) keep the
-	 * plenEff/16 single-attempt floor and pay no scan charge.
+	 * fcap = remaining/W + 1, so a non-overflowing f keeps f * W <=
+	 * remaining + W — the charge saturates instead of overflowing
+	 * (the same arithmetic guards the plain-find branch at /16;
+	 * W >= 1 here because a gate item exists and W >= plenEff).
+	 * Anchored patterns (startsFactor false) keep the W/16
+	 * single-attempt floor and pay no scan charge.
 	 * Conservative worst case: a long needle-shaped pattern that
 	 * would actually match with a modest F can be rejected (the
 	 * fidelity fixtures pin the passing side; see LUA_BRIDGE.md). */
+	uint64_t width = (uint64_t) plenEff;
+	if (hasBackref && n) {
+		width = _luaQExpandedWidth(items, n, plenEff);
+	}
 	if (!saturated && !scanTrip && !(ninst == 0 && candOverflow)) {
 		if (startsFactor) {
 			if (gateIdx < n) {
-				uint64_t fcap = remaining / plenEff + 1;
+				uint64_t fcap = remaining / width + 1;
 				bool over;
 				uint64_t f = _luaQCountInSet(items[gateIdx].bits, subject, nEff, fcap, &over);
-				uint64_t t = over ? _LUAQ_TERM_SAT : f * plenEff;
+				uint64_t t = over ? _LUAQ_TERM_SAT : f * width;
 				if (t > firstTerm) {
 					firstTerm = t;
 				}
-			} else if (plenEff) {
+			} else if (width) {
 				/* blocker or all-can-empty prefix: every start is a
 				 * candidate, no scan needed (saturation-guarded: the
 				 * callers cap the subject, this is belt and braces) */
-				uint64_t t = (uint64_t) nEff > _LUAQ_TERM_SAT / (uint64_t) plenEff ?
-					_LUAQ_TERM_SAT : (uint64_t) nEff * (uint64_t) plenEff;
+				uint64_t t = (uint64_t) nEff > _LUAQ_TERM_SAT / width ?
+					_LUAQ_TERM_SAT : (uint64_t) nEff * width;
 				if (t > firstTerm) {
 					firstTerm = t;
 				}
 			}
 		} else {
-			uint64_t t = plenEff / 16;
+			uint64_t t = width / 16;
 			if (t > firstTerm) {
 				firstTerm = t;
 			}
@@ -2371,8 +2596,10 @@ static int _luaQuotaCoWrap(lua_State* lua) {
  *    subject scans, likewise pre-checked inside the analyzer; plain
  *    find charges the literal-scan shape F*#needle/16 instead, with no
  *    analysis and no width cap; unanchored patterns additionally pay
- *    the literal-scan term F*#p of the GATE item (FIX6 term, FIX7
- *    divisor 1 — scaled-to-budget calibration); gmatch
+ *    the literal-scan term F*W of the GATE item (FIX6 term, FIX7
+ *    divisor 1 — scaled-to-budget calibration; FIX8 width
+ *    W = #p + the bounded capture length of every backreference
+ *    item — expanded per-attempt width); gmatch
  *    wraps the returned iterator so every step is charged, the full
  *    first-iteration charge applying once per invocation (FIX6 serial);
  *    patterns over _LUAQ_PATTERN_MAX bytes and subjects over

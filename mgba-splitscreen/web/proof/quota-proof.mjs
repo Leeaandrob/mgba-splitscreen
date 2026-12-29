@@ -39,10 +39,13 @@
 // quantifier prefix ("b*"..a^5000.."b" over a^100000) recursively
 // compared ~5000 items at every start and ran 2.85 s/frame, 11.4 s at
 // load, while the old qmax==0 literal gate never fired; the pattern
-// literal term is F*plen counted over the GATE
+// literal term is F*W counted over the GATE
 // item — the first mandatory CHAR item after skipping leading
 // captures/frontiers/can-empty quantifiers, with a blocker or no gate
-// meaning every start is a candidate; gmatch amortizes the full
+// meaning every start is a candidate (FIX8: W = plen + the bounded
+// capture length of every backreference item, so a repeated
+// backreference's expanded width is charged, not just the pattern
+// bytes); gmatch amortizes the full
 // first-iteration charge per INVOCATION through a serial in the
 // context, so the match-then-failing-tail iterator shape trips up
 // front in every later frame; the pattern subject is hard-capped at
@@ -65,7 +68,25 @@
 // work a fitting charge can buy is ~28 ms in a frame and ~285 ms at
 // load — scenario y pins exactly that scaled shape, b?/b-/(b*)
 // variants, frame and load, find/match/gsub, with zero quota errors
-// as the deadline proof; plain find keeps /16). Synthetic scripts
+// as the deadline proof; plain find keeps /16), plus the FIX8
+// expanded-width charge (z: the literal term charges the EXPANDED
+// per-attempt width W = plen + the bounded (maximum) capture length
+// of every backreference item — the pattern bytes understated the
+// per-attempt compare width, so (a^295)%1x147b over a^80000 charged
+// F*plen = 47.4M, fitting the 50M load budget, while the matcher
+// memcmp-compared up to 295 bytes per %1 at every start: 1124 ms at
+// load against the 500 ms deadline; W = 592 + 147*295 = 43,957
+// charges F*W = 3,516,560,000, contained in frames and at load
+// across can-empty-prefix / class-set / nested / multiple-capture /
+// variable / anchored variants — the nested and multiple-capture
+// fixtures are DISCRIMINATING (a naive walk that prices a capture at
+// its literal content, or counts only %1, would fit the budget) —
+// with the scaled-to-budget fitting shapes pinned exact (frame
+// 4,630,000 of 5M, load 45,840,000 of 50M, zero quota errors as the
+// deadline proof) and legitimate backref patterns — nested captures,
+// position-capture numbering, gmatch backrefs, stock's own
+// invalid-capture-index error through the delegation — passing
+// exactly in a frame callback). Synthetic scripts
 // only, no ROM.
 //
 // Any failed assertion throws; the runner reports the error and exits nonzero.
@@ -2936,7 +2957,525 @@ export async function runQuotaProof(Module, syntheticSource) {
       }
     }
 
-    result.asserts = 'all scenarios a-y passed';
+
+    // ---- z. FIX8: expanded-width literal charge (W) ----
+    {
+      // The FIX8 re-review HOLD: the literal term charged the PATTERN
+      // bytes, but a backreference re-matches its whole capture at
+      // every start, so the per-attempt compare width is the EXPANDED
+      // width W = plenEff + the bounded (maximum) length of every
+      // backreference item's capture (saturating; a variable /
+      // position / unclosed / unknown capture adds 0 — the segment
+      // model already charges variable captures, and invalid
+      // backrefs error cheaply in stock Lua on first reach). The
+      // probe: subject a^80000, pattern "("..a^295..")"..("%1"):rep
+      // (147).."b" — plen 592, gate = first 'a', F = 80000: F*plen =
+      // 47,360,000 fits the 50M load budget, but the matcher
+      // memcmp-compares up to 295 bytes per %1 at every start —
+      // measured 1124 ms at load (deadline 500 ms). W = 592 +
+      // 147*295 = 43,957 charges F*W = 3,516,560,000 and the
+      // precharge rejects before the matcher runs. No-backref
+      // patterns keep W = plenEff exactly, so every FIX7 charge is
+      // unchanged. Containment in frames and at load, the scaled
+      // fitting shapes as the calibration pin, discriminating
+      // variants, and legitimate backref fidelity.
+
+      // z1: frame containment, the original shape. Every call is
+      // rejected up front (fcap = 5M/43,957 + 1 = 114: the candidate
+      // count scan saturates almost immediately).
+      {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'big = string.rep("a", 80000)',
+          'pat = "(" .. string.rep("a", 295) .. ")" .. ("%1"):rep(147) .. "b"',
+          'z_exact = 0',
+          'callbacks:add("frame", function()',
+          '  local v = (frame_n or 0) + 1',
+          '  frame_n = v',
+          '  local op = (v - 1) % 3',
+          '  if op == 0 then',
+          '    if big:find(pat) == nil then z_exact = z_exact + 1 end',
+          '  elseif op == 1 then',
+          '    if string.match(big, pat) == nil then z_exact = z_exact + 1 end',
+          '  else',
+          '    local g, n = string.gsub(big, pat, "x")',
+          '    if n == 0 and #g == 80000 then z_exact = z_exact + 1 end',
+          '  end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const hostFrames = readGlobal('host_frames');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const errors = stat(STAT.ERROR_COUNT) - errBefore;
+        const code = stat(STAT.LAST_ERROR_CODE);
+        expect(hostFrames >= 20, 'scenario z1: frames must keep advancing', { hostFrames });
+        expect(quotaErrors === 20,
+          'scenario z1: every frame must end in a quota error (20/20)', { quotaErrors });
+        expect(errors === 20, 'scenario z1: 20 quota errors / 20 frames', { errors });
+        expect(code === ERR.QUOTA_INSTR, 'scenario z1: error code should be quota-instructions', { code });
+        expect(ms20 < 1000,
+          'scenario z1: contained fast (the expanded charge rejects before the matcher runs)',
+          { ms20 });
+        result.scenarios.z1_expanded_frame = {
+          probe: 'rotate find/match/gsub of (a^295)%1x147b over a^80000, DEFAULT quota',
+          charge: 'W = 592 + 147*295 = 43,957; F*W = 80,000*43,957 = 3,516,560,000 > 5M',
+          quotaErrors, errors, hostFrames, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
+        };
+      }
+
+      // z2: frame scaled-to-budget FITTING (the calibration pin).
+      // Subject a^10000, pattern (a^20)%1x20b: plen 63,
+      // W = 63 + 20*20 = 463, F*W = 10,000*463 = 4,630,000 < 5M
+      // (+ analysis 63*128 = 8,064 + base 10,000/16 + 63/16 + 1 = 629;
+      // no segment term — the pattern has no quantified items — and no
+      // scan charge: only the gate count scan runs, covered by the
+      // base). The most matcher work an EXPANDED fitting charge can
+      // buy: ~10,000 starts x ~421 compare steps ≈ 4.2M steps per
+      // frame (~24 ms expected). Zero quota errors is the deadline
+      // proof — the pattern wrappers force a post-delegation clock
+      // read, so a >50 ms frame would surface as a quota time error.
+      {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'big = string.rep("a", 10000)',
+          'pat = "(" .. string.rep("a", 20) .. ")" .. ("%1"):rep(20) .. "b"',
+          'z_exact = 0',
+          'callbacks:add("frame", function()',
+          '  local v = (frame_n or 0) + 1',
+          '  frame_n = v',
+          '  local op = (v - 1) % 3',
+          '  if op == 0 then',
+          '    if big:find(pat) == nil then z_exact = z_exact + 1 end',
+          '  elseif op == 1 then',
+          '    if string.match(big, pat) == nil then z_exact = z_exact + 1 end',
+          '  else',
+          '    local g, n = string.gsub(big, pat, "x")',
+          '    if n == 0 and #g == 10000 then z_exact = z_exact + 1 end',
+          '  end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const hostFrames = readGlobal('host_frames');
+        const exact = readGlobal('z_exact');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const errors = stat(STAT.ERROR_COUNT) - errBefore;
+        expect(hostFrames >= 20, 'scenario z2: frames must keep advancing', { hostFrames });
+        expect(exact === 20, 'scenario z2: every scaled call must return the exact nil/0 result', { exact });
+        expect(quotaErrors === 0 && errors === 0,
+          'scenario z2: a scaled-to-budget expanded call must fit the frame budget AND deadline',
+          { quotaErrors, errors });
+        expect(ms20 < 1000, 'scenario z2: inside the 50 ms/frame deadline', { ms20 });
+        result.scenarios.z2_scaled_frame = {
+          probe: 'rotate find/match/gsub of (a^20)%1x20b over a^10000, DEFAULT quota',
+          charge: 'W = 63 + 20*20 = 463; F*W = 10,000*463 = 4,630,000 of 5M (+ analysis 8,064 + base 629)',
+          exact, quotaErrors, errors, hostFrames, ms20, msPerFrame: ms20 / 20,
+        };
+      }
+
+      // z3: load containment, the original shape — top-level find /
+      // match / gsub / gmatch-first-iteration loads of (a^295)%1x147b
+      // over a^80000. Charge = base (5,000 + 37 + 1 = 5,038) +
+      // analysis 592*128 = 75,776 + literal 80,000*43,957 = 3.5e9 >>
+      // the 50M load budget: every load fails contained, fast (the
+      // fcap count scan stops at fcap = 50M/43,957 + 1 = 1,138
+      // candidates). gmatch shape as the model has it: CREATION pays
+      // only base+analysis (no scans), so the load reaches the first
+      // iteration and fails there — it()'s c1 = 4 + the saturated
+      // literal term — asserted as observed, not forced.
+      {
+        const loads = [
+          ['find', 'return big:find(pat)'],
+          ['match', 'return string.match(big, pat)'],
+          ['gsub', 'local g, n = string.gsub(big, pat, "x") return g, n'],
+          ['gmatch-first', 'local it = big:gmatch(pat) return it()'],
+        ];
+        const z3 = {};
+        for (const [op, tail] of loads) {
+          const t0 = performance.now();
+          const rc = restart([
+            'local big = string.rep("a", 80000)',
+            'local pat = "(" .. string.rep("a", 295) .. ")" .. ("%1"):rep(147) .. "b"',
+            tail,
+          ].join('\n'));
+          const loadMs = performance.now() - t0;
+          expect(rc === -4, `scenario z3 (${op}): the expanded-width load must fail contained`, { rc, loadMs });
+          expect(loadMs < 500,
+            `scenario z3 (${op}): inside the 500 ms load deadline (was 1124 ms pre-FIX8)`,
+            { loadMs });
+          const code = stat(STAT.LAST_ERROR_CODE);
+          expect(code === ERR.QUOTA_INSTR,
+            `scenario z3 (${op}): the load failure must classify as quota-instructions`, { code });
+          z3[op] = { loadRc: rc, loadMs, lastErrorCode: code };
+        }
+        const msg = copyLastError();
+        expect(msg.text.includes('MGS_QUOTA') && msg.text.includes('instruction'),
+          'scenario z3: the message must carry the MGS_QUOTA instruction marker', msg);
+        expect(load('z3_ok = 5') === 0,
+          'scenario z3: a good load must succeed right after (host alive)');
+        expect(readGlobal('z3_ok') === 5,
+          'scenario z3: the good load must have actually run', { z3ok: readGlobal('z3_ok') });
+        result.scenarios.z3_expanded_load = {
+          probe: 'top-level find/match/gsub/gmatch-first-iteration of (a^295)%1x147b over a^80000 (load budget 50M/500 ms)',
+          charge: 'W = 43,957; F*W = 3,516,560,000 >> 50M (gmatch: creation fits, the first iteration carries c1)',
+          loads: z3,
+        };
+      }
+
+      // z4: load scaled FITTING: subject a^80000, pattern (a^20)%1x25b
+      // — plen 73, W = 73 + 25*20 = 573, F*W = 80,000*573 =
+      // 45,840,000 < 50M (+ analysis 73*128 = 9,344 + base 5,005). The
+      // most matcher work an EXPANDED fitting load charge can buy:
+      // ~80,000 starts x ~521 compare steps ≈ 41.7M steps (~240 ms
+      // expected).
+      {
+        const loads = [
+          ['find', 'z4_ok = (big:find(pat) == nil) and 1 or 0'],
+          ['match', 'z4_ok = (string.match(big, pat) == nil) and 1 or 0'],
+          ['gsub', 'local g, n = string.gsub(big, pat, "x") z4_ok = (n == 0 and #g == 80000) and 1 or 0'],
+        ];
+        const z4 = {};
+        for (const [op, tail] of loads) {
+          const t0 = performance.now();
+          const rc = restart([
+            'local big = string.rep("a", 80000)',
+            'local pat = "(" .. string.rep("a", 20) .. ")" .. ("%1"):rep(25) .. "b"',
+            tail,
+          ].join('\n'));
+          const loadMs = performance.now() - t0;
+          const ok = readGlobal('z4_ok');
+          expect(rc === 0, `scenario z4 (${op}): the scaled load must fit the load budget`, { rc, loadMs });
+          expect(ok === 1, `scenario z4 (${op}): exact nil/0 result`, { ok });
+          expect(loadMs < 500, `scenario z4 (${op}): inside the 500 ms load deadline`, { loadMs });
+          z4[op] = { loadRc: rc, loadMs, exact: ok };
+        }
+        result.scenarios.z4_scaled_load = {
+          probe: 'top-level find/match/gsub of (a^20)%1x25b over a^80000 (load budget 50M/500 ms)',
+          charge: 'W = 73 + 25*20 = 573; F*W = 80,000*573 = 45,840,000 of 50M (+ analysis 9,344 + base 5,005)',
+          loads: z4,
+        };
+      }
+
+      // z5: containment variants (discriminating where stated).
+      {
+        const z5 = {};
+
+        // (a) can-empty prefix: "b*" before the capture does not
+        // change the gate (the gate search skips can-empty quantified
+        // items — still the first 'a') or the containment: plen 594,
+        // W = 594 + 147*295 = 43,959, F*W >> 5M, contained per frame.
+        {
+          restartWith([
+            'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+            'big = string.rep("a", 80000)',
+            'pat = "b*" .. "(" .. string.rep("a", 295) .. ")" .. ("%1"):rep(147) .. "b"',
+            'callbacks:add("frame", function() return big:find(pat) end)',
+          ].join('\n'));
+          const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+          const ms20 = runFrames(20);
+          const hostFrames = readGlobal('host_frames');
+          const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+          expect(hostFrames >= 20, 'scenario z5 (can-empty): frames must keep advancing', { hostFrames });
+          expect(quotaErrors === 20,
+            'scenario z5 (can-empty): every frame must end in a quota error', { quotaErrors });
+          expect(ms20 < 1000, 'scenario z5 (can-empty): contained fast', { ms20 });
+          z5.canEmptyPrefixFrame = {
+            probe: 'find of b*..(a^295)%1x147b over a^80000 per frame, DEFAULT quota',
+            charge: 'W = 594 + 147*295 = 43,959; F*W >> 5M',
+            quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20,
+          };
+        }
+
+        // (b) class/set capture: ([a]x295)%1x147b over a^80000 at
+        // load — every [a] set item is a mandatory CHAR item, so the
+        // capture's bounded length is 295 exactly like the literal
+        // probe: plen 1,182, W = 1,182 + 147*295 = 44,547, F*W >> 50M,
+        // the load fails contained.
+        {
+          const t0 = performance.now();
+          const rc = restart([
+            'local big = string.rep("a", 80000)',
+            'local pat = "(" .. string.rep("[a]", 295) .. ")" .. ("%1"):rep(147) .. "b"',
+            'return big:find(pat)',
+          ].join('\n'));
+          const loadMs = performance.now() - t0;
+          expect(rc === -4, 'scenario z5 (set): the class-set load must fail contained', { rc, loadMs });
+          expect(loadMs < 500, 'scenario z5 (set): fast, inside the 500 ms load deadline', { loadMs });
+          z5.setCaptureLoad = {
+            probe: 'top-level find of ([a]x295)%1x147b over a^80000 (load budget 50M/500 ms)',
+            charge: 'W = 1,182 + 147*295 = 44,547; F*W >> 50M',
+            loadRc: rc, loadMs,
+          };
+        }
+
+        // (c) nested DISCRIMINATING: frame, subject a^5000, pattern
+        // ((a^25)%2)%1x20b — plen 72, capture2 = (a^25) has length
+        // 25, capture1 = ((a^25)%2) accumulates 25 + 25 (%2) = 50,
+        // so W = 72 + 25 (the %2 item) + 20*50 (the %1 items) = 1,097
+        // and F*W = 5,000*1,097 = 5,485,000 > 5M must trip. A walk
+        // that priced capture1 at its literal content only (25, not
+        // the %2-expanded 50) would charge 5,000*597 = 2,985,000 and
+        // FIT — the assertion pins the nested accumulation.
+        {
+          restartWith([
+            'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+            'big = string.rep("a", 5000)',
+            'pat = "(" .. "(" .. string.rep("a", 25) .. ")" .. "%2" .. ")" .. ("%1"):rep(20) .. "b"',
+            'callbacks:add("frame", function() return big:find(pat) end)',
+          ].join('\n'));
+          const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+          const ms20 = runFrames(20);
+          const hostFrames = readGlobal('host_frames');
+          const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+          expect(hostFrames >= 20, 'scenario z5 (nested): frames must keep advancing', { hostFrames });
+          expect(quotaErrors === 20,
+            'scenario z5 (nested): the nested-expanded charge must trip every frame (naive capture1=25 would fit)',
+            { quotaErrors });
+          expect(ms20 < 1000, 'scenario z5 (nested): contained fast', { ms20 });
+          z5.nestedDiscriminatingFrame = {
+            probe: 'find of ((a^25)%2)%1x20b over a^5000 per frame, DEFAULT quota',
+            charge: 'W = 72 + 25 + 20*50 = 1,097; F*W = 5,485,000 > 5M (naive capture1=25: 2,985,000 fits)',
+            quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20,
+          };
+        }
+
+        // (d) multiple captures DISCRIMINATING: frame, subject
+        // a^10000, pattern (a^30)(a^30)(%1%2)x10b — plen 105
+        // (32+32+10*4+1), capture1 = capture2 = 30,
+        // W = 105 + 10*(30+30) = 705, F*W = 10,000*705 = 7,050,000 >
+        // 5M must trip. Counting only %1 (not %2) would charge
+        // 10,000*405 = 4,050,000 and FIT.
+        {
+          restartWith([
+            'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+            'big = string.rep("a", 10000)',
+            'pat = "(" .. string.rep("a", 30) .. ")" .. "(" .. string.rep("a", 30) .. ")" .. ("%1%2"):rep(10) .. "b"',
+            'callbacks:add("frame", function() return big:find(pat) end)',
+          ].join('\n'));
+          const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+          const ms20 = runFrames(20);
+          const hostFrames = readGlobal('host_frames');
+          const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+          expect(hostFrames >= 20, 'scenario z5 (multi): frames must keep advancing', { hostFrames });
+          expect(quotaErrors === 20,
+            'scenario z5 (multi): both captures must be charged (counting only %1 would fit)',
+            { quotaErrors });
+          expect(ms20 < 1000, 'scenario z5 (multi): contained fast', { ms20 });
+          z5.multiCaptureDiscriminatingFrame = {
+            probe: 'find of (a^30)(a^30)(%1%2)x10b over a^10000 per frame, DEFAULT quota',
+            charge: 'W = 105 + 10*60 = 705; F*W = 7,050,000 > 5M (only %1: 4,050,000 fits)',
+            quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20,
+          };
+        }
+
+        // (e) variable capture: (a*)%1x147b over a^80000 at load — W
+        // adds 0 BY DESIGN (a* is unbounded, so %1 is an invalid
+        // target and the enclosing capture is VARIABLE), but the
+        // SEGMENT term contains the shape: the a* segment (count 1)
+        // is closed by the backreference blocker, E = 1 + starts + 1
+        // = 3, runSum binomial(80,003,3) ≈ 8.5e14 >> 50M: rc -4, fast
+        // (the run-sum scan stops as soon as it passes the budget).
+        {
+          const t0 = performance.now();
+          const rc = restart([
+            'local big = string.rep("a", 80000)',
+            'local pat = "(a*)" .. ("%1"):rep(147) .. "b"',
+            'return big:find(pat)',
+          ].join('\n'));
+          const loadMs = performance.now() - t0;
+          expect(rc === -4, 'scenario z5 (variable): the variable-capture load must fail contained', { rc, loadMs });
+          expect(loadMs < 500, 'scenario z5 (variable): fast, inside the 500 ms load deadline', { loadMs });
+          z5.variableCaptureLoad = {
+            probe: 'top-level find of (a*)%1x147b over a^80000 (load budget 50M/500 ms)',
+            charge: 'W adds 0 by design; the segment term (E=3 over an 80,000-run) contains it',
+            loadRc: rc, loadMs,
+          };
+        }
+
+        // (f) anchored original shape: ^(a^295)%1x147b over a^80000
+        // at load FITS — anchored means a single attempt, charged the
+        // W/16 floor: 43,957/16 = 2,747 + base 5,038 + analysis 75,776
+        // ≈ 83.5k < 50M: rc 0, exact nil (the capture and all 147 %1's
+        // match but the trailing 'b' never does), fast.
+        {
+          const t0 = performance.now();
+          const rc = restart([
+            'local big = string.rep("a", 80000)',
+            'local pat = "^(" .. string.rep("a", 295) .. ")" .. ("%1"):rep(147) .. "b"',
+            'z5f_ok = (big:find(pat) == nil) and 1 or 0',
+          ].join('\n'));
+          const loadMs = performance.now() - t0;
+          const ok = readGlobal('z5f_ok');
+          expect(rc === 0, 'scenario z5 (anchored): the anchored load must fit (single attempt)', { rc, loadMs });
+          expect(ok === 1, 'scenario z5 (anchored): exact nil result', { ok });
+          expect(loadMs < 500, 'scenario z5 (anchored): fast, inside the 500 ms load deadline', { loadMs });
+          z5.anchoredFitsLoad = {
+            probe: 'top-level find of ^(a^295)%1x147b over a^80000 (load budget 50M/500 ms)',
+            charge: 'anchored floor W/16 = 2,747 + base + analysis ≈ 83.5k < 50M',
+            loadRc: rc, loadMs, exact: ok,
+          };
+        }
+
+        // (g) position capture inside a bounded capture (the audit
+        // escape): ((a^295)())%1x147b over a^80000 at load — the '()'
+        // consumes capture 3 (numbering by opening order) and is
+        // zero-width, so capture1 = ((a^295)()) still has bounded
+        // length 295 and every %1 memcmp-compares those 295 bytes:
+        // plen 596, W = 596 + 147*295 = 43,961, F*W = 80,000*43,961
+        // = 3,516,880,000 >> 50M, rc -4 fast. A walk that PUSHED a
+        // frame for the '()' (the parser consumed both parens, so no
+        // CAP_CLOSE pops it) would let the final ')' pop the position
+        // frame instead of capture1 — capture1 never closes, every %1
+        // adds 0, W = plen = 596 and 80,000*596 = 47,680,000 FITS the
+        // load budget: the matcher would run the full HOLD (this
+        // variant discriminates exactly that).
+        {
+          const t0 = performance.now();
+          const rc = restart([
+            'local big = string.rep("a", 80000)',
+            'local pat = "((" .. string.rep("a", 295) .. ")()" .. ")" .. ("%1"):rep(147) .. "b"',
+            'return big:find(pat)',
+          ].join('\n'));
+          const loadMs = performance.now() - t0;
+          expect(rc === -4,
+            'scenario z5 (position): the position-capture load must fail contained (capture1 must close and charge the %1s)',
+            { rc, loadMs });
+          expect(loadMs < 500, 'scenario z5 (position): fast, inside the 500 ms load deadline', { loadMs });
+          z5.positionCaptureLoad = {
+            probe: 'top-level find of ((a^295)())%1x147b over a^80000 (load budget 50M/500 ms)',
+            charge: 'W = 596 + 147*295 = 43,961; F*W = 3,516,880,000 >> 50M (frame-desync walk: W = 596, F*W = 47,680,000 fits — the escape)',
+            loadRc: rc, loadMs,
+          };
+        }
+
+        result.scenarios.z5_variants = z5;
+      }
+
+      // z6: legitimate backref fidelity — exact results, zero quota
+      // errors, zero errors, run in a FRAME callback (stated: frame
+      // preferred; one invocation under the DEFAULT quota, every
+      // charge tiny — the widest is (a^100)%1 over a^200 at
+      // W = 104 + 100 = 204, F*W = 40,800). Includes both position-
+      // capture fixtures: the numbering probe '()(a^10)%2' (the '()'
+      // consumes capture 1) and the position-inside-bounded-capture
+      // probe '((a^10)())%1' (the '()' consumes capture 3, capture1
+      // keeps bounded length 10 and %1 repeats it), plus stock's own
+      // invalid-capture-index error text through the delegation
+      // (Lua 5.4.7 lstrlib raises "invalid capture index %N"; the
+      // estimator delegates and the error surfaces unchanged,
+      // catchable by pcall like any normal error).
+      {
+        const rc = restart([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'z6_checks = 0',
+          'z6_failed = 0',
+          'local function ok(c)',
+          '  z6_checks = z6_checks + 1',
+          '  if not c then z6_failed = z6_failed + 1 end',
+          'end',
+          'local function run()',
+          // (ab)%1%1 over "ababab": exact find 1..6; match returns the
+          // CAPTURE ("ab") — match pushes captures only (push_captures)
+          '  do',
+          '    local f1, f2 = string.find("ababab", "(ab)%1%1")',
+          '    ok(f1 == 1 and f2 == 6)',
+          '    local m = string.match("ababab", "(ab)%1%1")',
+          '    ok(m == "ab")',
+          '  end',
+          // (%a+)%s%1 over "hello hello": match captures "hello"
+          // (a VARIABLE capture — W adds 0, the segment term is tiny)
+          '  do',
+          '    local f1, f2 = string.find("hello hello", "(%a+)%s%1")',
+          '    ok(f1 == 1 and f2 == 11)',
+          '    local m = string.match("hello hello", "(%a+)%s%1")',
+          '    ok(m == "hello")',
+          '  end',
+          // ((a)(b))%2%3%1 over "ababab": nested captures, exact —
+          // match returns capture1/capture2/capture3 in order
+          '  do',
+          '    local f1, f2 = string.find("ababab", "((a)(b))%2%3%1")',
+          '    ok(f1 == 1 and f2 == 6)',
+          '    local c1, c2, c3 = string.match("ababab", "((a)(b))%2%3%1")',
+          '    ok(c1 == "ab" and c2 == "a" and c3 == "b")',
+          '  end',
+          // (a^100)%1 over a^200: exact find 1..200
+          '  do',
+          '    local s = string.rep("a", 200)',
+          '    local f1, f2 = s:find("(" .. string.rep("a", 100) .. ")%1")',
+          '    ok(f1 == 1 and f2 == 200)',
+          '  end',
+          // ()(a^10)%2 over a^20: position-capture numbering — the
+          // zero-width '()' consumes capture 1 (find returns its
+          // POSITION as an integer), the (a^10) is capture 2 (find
+          // returns its TEXT), and %2 matches it: exact find 1..20.
+          // (The pattern is built with string.rep: in Lua patterns
+          // '^' is an anchor/literal, not repetition.)
+          '  do',
+          '    local s = string.rep("a", 20)',
+          '    local f1, f2, p1, c2 = s:find("()" .. "(" .. string.rep("a", 10) .. ")" .. "%2")',
+          '    ok(f1 == 1 and f2 == 20 and p1 == 1 and type(c2) == "string" and #c2 == 10)',
+          '  end',
+          // ((a^10)())%1 over a^20: position capture INSIDE a bounded
+          // capture — the '()' consumes capture 3 and is zero-width,
+          // so capture1 = ((a^10)()) has bounded length 10 and %1
+          // repeats it (the analyzer's W = 18 + 10 = 28, F*W = 560,
+          // no quota trip): exact find 1..20 with c1/c2 the a^10 text
+          // and p3 the position capture 11.
+          '  do',
+          '    local s = string.rep("a", 20)',
+          '    local f1, f2, c1, c2, p3 = s:find("((" .. string.rep("a", 10) .. ")()" .. ")" .. "%1")',
+          '    ok(f1 == 1 and f2 == 20 and c1 == c2 and #c1 == 10 and p3 == 11)',
+          '  end',
+          // gmatch (%a)%1 over "aa bb aa": yields a, b, a
+          '  do',
+          '    local acc = {}',
+          '    for m in string.gmatch("aa bb aa", "(%a)%1") do acc[#acc + 1] = m end',
+          '    ok(#acc == 3 and acc[1] == "a" and acc[2] == "b" and acc[3] == "a")',
+          '  end',
+          // anchored ^(a^100)%1$ over a^200: exact find 1..200
+          '  do',
+          '    local s = string.rep("a", 200)',
+          '    local f1, f2 = s:find("^(" .. string.rep("a", 100) .. ")%1$")',
+          '    ok(f1 == 1 and f2 == 200)',
+          '  end',
+          // invalid backref: stock's own error text surfaces through
+          // the delegation and stays pcall-catchable
+          '  do',
+          '    local pok, perr = pcall(string.match, "aaa", "%1")',
+          '    ok(pok == false and type(perr) == "string"',
+          '       and perr:find("invalid capture index", 1, true) ~= nil',
+          '       and perr:find("%1", 1, true) ~= nil)',
+          '  end',
+          'end',
+          'callbacks:add("frame", function() run() z6_ran = (z6_ran or 0) + 1 end)',
+        ].join('\n'));
+        expect(rc === 0, 'scenario z6: the fidelity script should load', { rc });
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        runFrames(1);
+        const checks = readGlobal('z6_checks');
+        const failed = readGlobal('z6_failed');
+        const ran = readGlobal('z6_ran');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const errors = stat(STAT.ERROR_COUNT) - errBefore;
+        expect(ran === 1, 'scenario z6: the fidelity frame callback must run', { ran });
+        expect(failed === 0 && checks === 12,
+          'scenario z6: every backref fidelity check must pass exactly (12 ok() calls in the block)',
+          { checks, failed });
+        expect(quotaErrors === 0 && errors === 0,
+          'scenario z6: legitimate backrefs must record zero errors of any kind',
+          { quotaErrors, errors });
+        result.scenarios.z6_legit_backref_fidelity = {
+          ran: 'frame callback, 1 frame, DEFAULT quota',
+          checks, failed, quotaErrorCount: quotaErrors, errorCount: errors,
+        };
+      }
+    }
+
+    result.asserts = 'all scenarios a-z passed';
     return result;
   } finally {
     if (watchdog) clearTimeout(watchdog);
