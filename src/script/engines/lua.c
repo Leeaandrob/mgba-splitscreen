@@ -862,17 +862,23 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * prefix escaped — "b*" .. a^5000 .. "b" over a^100000 closed only
  * its tiny b* segment (runSum 0 over an all-'a' subject) while every
  * start recursively compared ~5000 literal items, 2.85 s per frame /
- * 11.4 s at load): literalTerm = F * plenEff/4 where F = subject
+ * 11.4 s at load): literalTerm = F * plenEff where F = subject
  * bytes in the charset of the GATE item — the first MANDATORY CHAR
  * item (quant 0 or '+') after skipping leading captures, %f frontiers
  * and can-empty quantified CHAR items ('*', '-', '?'), which match
  * empty and so do not gate candidate starts; a leading blocker (%b,
  * backreference, '$') or no gate item at all means every start is a
- * candidate and F = nEff. The divisor 4 (vs the plain-find 16)
- * reflects the recursive matcher being ~9x slower per compare than
- * lmemfind (5e8 item steps = 2.85 s; /4 charges 125M for the probe
- * shape — containing the frame AND load budgets; /16 = 31M would pass
- * the 50M load budget and burn). Plain find keeps F * #needle/16
+ * candidate and F = nEff. FIX6 charged this term at /4, which
+ * contained the probe above (125M) but not a shape SCALED TO THE
+ * BUDGET: F*plen just under 4x the budget charges just under the
+ * budget and then burns F*plen recursive item steps — measured
+ * 120-177 ms per frame and 1469 ms at load in the FIX7 re-review
+ * (deadlines 50/500 ms). FIX7 therefore charges /1: the recursive
+ * matcher does ~1 item step per charged unit (5e8 steps = 2.85 s,
+ * ~175M steps/s), so a full 5M frame budget buys ~5M steps (~28 ms)
+ * and a full 50M load budget ~285 ms — inside both deadlines; /2
+ * would still buy ~10M steps (~57 ms) per frame, past the deadline.
+ * The probe shape now charges 500.3M. Plain find keeps F * #needle/16
  * (lmemfind; the same honest full-width conservative worst case —
  * FIX5 removed the old min(plen,64), which a 10001-byte needle over a
  * homogeneous subject escaped at 344-372 ms per call); %b items get
@@ -2074,20 +2080,26 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 	 * "b*" .. rep("a",5000) .. "b" over rep("a",100000) closed only its
 	 * tiny b* segment — runSum 0 over an all-'a' subject, a 3-unit
 	 * term — while every start recursively compared ~5000 literal
-	 * items: 2.85 s per frame, 11.4 s at load, measured). The pattern
-	 * matcher is recursive per item, ~9x slower per compare than plain
-	 * lmemfind in the probe (5e8 item steps = 2.85 s), so the divisor
-	 * is 4, not the plain find 16: F * plenEff/4 charges 125M units
-	 * for the probe shape — containing the 5M frame budget AND the 50M
-	 * load budget of a single load call (/16 = 31M would pass the load
-	 * budget and burn). F = subject bytes in the GATE item's charset
-	 * (the gate search above); with no gate item every start is a
-	 * candidate and F = nEff with no scan. The candidate count stops
-	 * at fcap = remaining*4/plenEff + 1, so a non-overflowing f keeps
-	 * f * plenEff <= ~remaining*4 + plenEff — the charge saturates
-	 * instead of overflowing when the width alone exceeds 4x the
-	 * remaining budget (the same arithmetic guards the plain-find
-	 * branch at /16). Anchored patterns (startsFactor false) keep the
+	 * items: 2.85 s per frame, 11.4 s at load, measured). FIX6 charged
+	 * F * plenEff/4 (125M for the probe shape — containing both
+	 * budgets), but the FIX7 re-review scaled the shape TO the budget:
+	 * F*plen just under 4x the budget charges just under the budget
+	 * and burns F*plen recursive item steps, 120-177 ms per frame /
+	 * 1469 ms at load against 50/500 ms deadlines. The divisor is
+	 * therefore 1, not the plain-find 16 and not 2: the matcher does
+	 * ~1 item step per charged unit (5e8 steps = 2.85 s in the probe,
+	 * ~175M steps/s), so the most work a fitting charge can buy is
+	 * ~5M steps (~28 ms) in a frame and ~50M (~285 ms) at load —
+	 * inside both deadlines, which the proof's scaled scenario y
+	 * pins (b?/b-/(b*) variants, frame and load, find/match/gsub).
+	 * F = subject bytes in the GATE item's charset (the gate search
+	 * above); with no gate item every start is a candidate and
+	 * F = nEff with no scan. The candidate count stops at
+	 * fcap = remaining/plenEff + 1, so a non-overflowing f keeps
+	 * f * plenEff <= remaining + plenEff — the charge saturates
+	 * instead of overflowing (the same arithmetic guards the
+	 * plain-find branch at /16; plenEff >= 1 here because a gate
+	 * item exists). Anchored patterns (startsFactor false) keep the
 	 * plenEff/16 single-attempt floor and pay no scan charge.
 	 * Conservative worst case: a long needle-shaped pattern that
 	 * would actually match with a modest F can be rejected (the
@@ -2095,10 +2107,10 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 	if (!saturated && !scanTrip && !(ninst == 0 && candOverflow)) {
 		if (startsFactor) {
 			if (gateIdx < n) {
-				uint64_t fcap = remaining > _LUAQ_TERM_SAT / 4 ? _LUAQ_TERM_SAT : remaining * 4 / plenEff + 1;
+				uint64_t fcap = remaining / plenEff + 1;
 				bool over;
 				uint64_t f = _luaQCountInSet(items[gateIdx].bits, subject, nEff, fcap, &over);
-				uint64_t t = over ? _LUAQ_TERM_SAT : f * plenEff / 4;
+				uint64_t t = over ? _LUAQ_TERM_SAT : f * plenEff;
 				if (t > firstTerm) {
 					firstTerm = t;
 				}
@@ -2107,7 +2119,7 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 				 * candidate, no scan needed (saturation-guarded: the
 				 * callers cap the subject, this is belt and braces) */
 				uint64_t t = (uint64_t) nEff > _LUAQ_TERM_SAT / (uint64_t) plenEff ?
-					_LUAQ_TERM_SAT : (uint64_t) nEff * (uint64_t) plenEff / 4;
+					_LUAQ_TERM_SAT : (uint64_t) nEff * (uint64_t) plenEff;
 				if (t > firstTerm) {
 					firstTerm = t;
 				}
@@ -2359,7 +2371,8 @@ static int _luaQuotaCoWrap(lua_State* lua) {
  *    subject scans, likewise pre-checked inside the analyzer; plain
  *    find charges the literal-scan shape F*#needle/16 instead, with no
  *    analysis and no width cap; unanchored patterns additionally pay
- *    the literal-scan term F*#p/4 of the GATE item (FIX6); gmatch
+ *    the literal-scan term F*#p of the GATE item (FIX6 term, FIX7
+ *    divisor 1 — scaled-to-budget calibration); gmatch
  *    wraps the returned iterator so every step is charged, the full
  *    first-iteration charge applying once per invocation (FIX6 serial);
  *    patterns over _LUAQ_PATTERN_MAX bytes and subjects over

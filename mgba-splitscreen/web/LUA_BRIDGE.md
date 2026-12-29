@@ -198,25 +198,32 @@ Every Lua engine context in this fork is bounded (engine side:
     default 5M budget rejects `R > ~3162` before delegating; the
     12-star probe (`R=48`) is astronomically over. Runs without a failing
     suffix are linear (`R/16`); **since FIX6 EVERY unanchored pattern is
-    additionally charged the literal-scan shape** `F × #pattern/4` —
+    additionally charged the literal-scan shape** `F × #pattern` —
     the old model gated it on "no quantified items", which a can-empty
     quantifier prefix escaped (`"b*" .. rep("a",5000) .. "b"` over
     `rep("a",100000)` closed only its tiny `b*` segment — runSum 0
     over an all-`a` subject, a 3-unit term — while every start
     recursively compared ~5000 literal items: 2.85 s per frame, 11.4 s
-    at load, measured). The divisor 4 (vs the plain-find 16 below)
-    reflects the recursive matcher being ~9x slower per compare than
-    lmemfind (5e8 item steps = 2.85 s; `/4` charges 125M for the probe
-    shape — containing the 5M frame budget AND the 50M load budget of
-    a single load call; `/16` = 31M would pass the load budget and
-    burn). `F` = subject bytes in the charset of the **gate item** —
+    at load, measured). FIX6 charged this term at `/4` (125M for the
+    probe shape — containing both budgets), but a shape **scaled to
+    the budget** escaped the calibration: `F × #pattern` just under
+    4× the budget charged just under the budget and burned that many
+    recursive item steps — **120–177 ms per frame, 1469 ms at load**
+    (deadlines 50/500 ms, FIX7 re-review). **Since FIX7 the divisor
+    is 1**: the matcher does ~1 item step per charged unit (5e8 steps
+    = 2.85 s, ~175M steps/s), so the most work a fitting charge can
+    buy is ~5M steps (~28 ms) in a frame and ~50M (~285 ms) at load,
+    inside both deadlines (`/2` would buy ~57 ms/frame — rejected;
+    plain find keeps `/16`, lmemfind being genuinely faster per
+    compare). The probe shape now charges 500.3M. `F` = subject bytes
+    in the charset of the **gate item** —
     the first MANDATORY CHAR item (quant 0 or `+`) after skipping
     leading captures, `%f` frontiers and can-empty quantified CHAR
     items (`* - ?`, which match empty and so do not gate candidate
     starts); a leading blocker (`%b`, a backreference, `$`) or no gate
     item at all means every start is a candidate and `F` = the whole
     effective subject (no scan). The candidate count stops at
-    `fcap = remaining*4/#pattern + 1` (saturation-safe arithmetic, the
+    `fcap = remaining/#pattern + 1` (saturation-safe arithmetic, the
     same shape as the plain-find guard at /16). Since FIX5 the width
     is the FULL pattern, no `min(#pattern,64)` cap (the literal
     matcher compares up to the whole pattern at
@@ -273,7 +280,7 @@ Every Lua engine context in this fork is bounded (engine side:
     computed at most once per parse, memcpy after — `rep("%a*")`
     patterns used to loop 256 ctype tests per item) —
     with unchanged semantics (same instances, peaks and terms for every
-    pattern; the a–x proof rows are the regression net). Patterns
+    pattern; the a–y proof rows are the regression net). Patterns
     longer than 16384 bytes, and **since FIX6 pattern subjects
     (the effective subject of find/match/gsub, the whole subject of
     gmatch creation, the subject of a lazy gmatch iteration) longer
@@ -308,10 +315,10 @@ Every Lua engine context in this fork is bounded (engine side:
     candidates** (`F × #needle/16` can exceed the budget even though
     the one true match would compare cleanly — the proof's w8 fixture
     family keeps the passing side of that line exact, though the same
-    5000-byte needle that passes a LOAD at `5000×5000/4` = 6.25M is
-    rejectable in a 5M frame since FIX6), and since FIX6 also a
+    5000-byte needle that passes a LOAD at `5000×5000` = 25M since
+    FIX7 is rejectable in a 5M frame), and since FIX6 also a
     **long literal run behind a can-empty quantifier prefix**
-    (`F × #pattern/4` is the bound), a **pattern call over a >1 MiB
+    (`F × #pattern` is the bound since FIX7), a **pattern call over a >1 MiB
     subject**, and a **one-match-per-frame gmatch over a
     candidate-rich subject** (the full first charge re-applies per
     invocation). Plain find,
@@ -554,7 +561,7 @@ After building, from the repository root:
 
 ```sh
 node mgba-splitscreen/web/proof/proof-node.mjs          # wave-2 regression
-node mgba-splitscreen/web/proof/quota-proof-node.mjs    # wave-3 quota proof (a-x)
+node mgba-splitscreen/web/proof/quota-proof-node.mjs    # wave-3 quota proof (a-y)
 ```
 
 Browser (Chromium headless via Playwright; reuse `proof-browser.mjs` with
@@ -794,7 +801,7 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
     over `"abc"`: (i) one find per frame must SUCCEED with the exact
     result 1..3 (charge = base + the 2,097,152-unit analysis charge
     (plen×128 since FIX6) + the no-gate literal term
-    `3×16384/4` = 12,288 + a linear term of 0 < 5M), zero quota
+    `3×16384` = 49,152 since FIX7 + a linear term of 0 < 5M), zero quota
     errors, and be fast — the
     generation-tracked bitmap scan (all-ones items skip the AND,
     unchanged intersections skip the snapshot copy) cut the estimator
@@ -813,8 +820,8 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
     word shape (`%f[%w]%w` → `string.upper`, `"Hello World"`, 2) is
     exact; the literal side — a 5000-byte needle that matches over a
     5000-byte subject (plain find `5000×5000/16` = 1.56M, pattern find
-    `5000×5000/4` = 6.25M — both < the 50M LOAD budget and exact
-    1..5000 since FIX6 charges the pattern side at /4; the same
+    `5000×5000` = 25M since FIX7 — both < the 50M LOAD budget and exact
+    1..5000; the same
     pattern call is now legitimately rejectable in a 5M FRAME) and a
     long failing needle over zero
     first-byte candidates (exact nil, plain AND pattern) — 11
@@ -836,18 +843,19 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
   - **x1** the literal+quantifier frame: `big = a`^100000, `pat =
     "b*"..a`^5000..`"b"` built at load, rotating
     find/match/gsub/gmatch-first per frame — every call rejected up
-    front (literal charge `100000×5003/4` = 125,075,000 > 5M), one
+    front (literal charge `100000×5003` = 500,300,000 > 5M since FIX7), one
     quota error per frame;
   - **x2** the load-time variant: the top-level find of the x1 shape
-    fails the load contained (`-4`, quota-instructions, fast — 125M >
+    fails the load contained (`-4`, quota-instructions, fast — 500.3M >
     the 50M load budget; was 11.4 s), and a good load succeeds right
     after;
   - **x3** the gmatch match-then-failing-tail shape: the iterator is
     created and its first iteration taken AT LOAD (exact match
-    1..5001; the full first charge `4 + 35000×5003/4` = 43.8M fits
-    the 50M load budget — the fixture tail is sized to 30000 a's
-    because the re-review's a^100000 tail would make the charge 131M
-    and fail the load itself), and the frame callback's `it()` — the
+    1..1001; the full first charge `4 + 31000×1003` = 31.1M fits
+    the 50M load budget — the fixture needle is a^1000 with an
+    a^30000 tail since FIX7, because at divisor 1 the FIX6 fixture
+    would charge 175M and fail the load itself), and the frame
+    callback's `it()` — the
     first iteration of a NEW invocation — re-pays the full charge
     through the FIX6 invocation-serial amortization and trips up
     front, one quota error per frame; plus the lazy-true variant
@@ -889,6 +897,26 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
     under the 1 MiB cap, charge ~450k) — 18 exact-result checks, zero
     errors, zero quota errors (s's 94/94, v6's 9/9 and w8's 11/11
     also re-pass on the same build).
+
+- **y. scaled-to-budget literal calibration (FIX7)** — the re-review
+  HOLD on FIX6's `/4` divisor: a literal shape scaled TO the budget
+  (`F × #pattern` just under 4× the budget) charged just under the
+  budget and burned that many recursive item steps, **120–177 ms per
+  frame / 1469 ms at load** against the 50/500 ms deadlines. The
+  divisor is now **1** (~1 item step per charged unit; `/2` ≈ 57
+  ms/frame rejected, plain find keeps `/16`):
+  - **y1** frame scaled: `b?`/`b-`/`(b*)`/`b*` + `a^42..b` over
+    `a^100000`, rotating find/match/gsub — literal charge 4.5M
+    (`(b*)` 4.7M) of the 5M frame budget, exact nil/0 every frame,
+    **zero quota errors** (the forced post-delegation clock read
+    makes that the deadline proof), inside 50 ms/frame;
+  - **y2** load scaled: top-level find (`b?`), match (`b-`), gsub
+    (`(b*)`) of prefix+`a^450..b` over `a^100000` — literal charge
+    45.3M (`(b*)` 45.5M) of the 50M load budget, exact nil/0, each
+    load inside the 500 ms deadline.
+  x1/x2 re-measure at the new charge (500.3M, still contained fast),
+  x3's fixture is resized (needle a^1000, tail a^30000, c1 31.1M —
+  stated in the proof), x7 fidelity 21/21 unchanged.
 
 The wave-2 proof (`proof.mjs` family) continues to run unchanged as a
 regression gate.
@@ -1471,6 +1499,63 @@ pattern cap); the measured charges elsewhere confirmed the mandated
 arithmetic exactly (e.g. `%a*`×100 charges 19 + 300×128 + 225 =
 38,644, matching the probe to the unit).
 
+## FIX7 measured gate run (2026-12-29, same machine/toolchain: nobara-pc, emcc 7.0.5, node v25.4.0)
+
+This round covers only the FIX7 re-review calibration: the unanchored
+pattern literal term's divisor **4 → 1**. FIX6's `/4` contained the
+original probe (`100000×5003/4` = 125M) but not a shape scaled to the
+budget — `F × #pattern` just under 4× the budget charged just under
+the budget and burned that many recursive item steps, measured by the
+re-review at **120–177 ms per frame and 1469 ms at load** (deadlines
+50/500 ms). At `/1` (~1 item step per charged unit, ~175M steps/s)
+the most work a fitting charge can buy is ~28 ms in a frame and
+~285 ms at load; `/2` (~57 ms/frame) was rejected. Plain find keeps
+`/16`, the anchored floor keeps `/16`, and nothing else in the model
+changed. Implemented by the coordinator directly (opencode glm-5.3
+spent over an hour in the read phase with no diff under provider
+contention and was stopped; the FIX7 prompt is preserved with the
+coordinator's records) — the coordinator built and re-proved
+everything below.
+
+**Build**: `bash mgba-splitscreen/web/build.sh` exit 0. Artifact sizes
+vs the FIX6 gate: wasm **1,211,737 B** (−45 B vs 1,211,782), js 73,316 B,
+`libmgba.a` 1,883,448 B, `liblua.a` 327,062 B.
+
+**Node quota proof** (`quota-proof-node.mjs`, scenarios a–y, 2 runs,
+both exit 0; run 1 / run 2):
+
+| Scenario | Measured |
+| --- | --- |
+| y1 | scaled frame, rotate `b?`/`b-`/`(b*)`/`b*`+`a^42..b` over `a^100000`, find/match/gsub: **20/20 exact nil/0, 0 quota errors, 0 errors**, **27.51 / 27.67 ms per frame** (literal charge 4.5M/4.7M of 5M; was **120–177 ms/frame** at `/4`) |
+| y2 | scaled loads, find(`b?`)/match(`b-`)/gsub(`(b*)`) of prefix+`a^450..b` over `a^100000`: **rc 0, exact nil/0**, loadMs **find 263.0 / 268.8, match 264.0 / 264.9, gsub 265.3 / 270.1 ms** (literal 45.3M/45.5M of 50M; was **1469 ms** at `/4`) |
+| x1 | literal+quantifier frame rotate: **20/20 quota errors**, **2.90 / 2.94 ms per frame** (charge now `100000×5003` = 500,300,000) |
+| x2 | top-level find of the x1 shape: **`-4` in 3.69 / 3.81 ms**, good load right after |
+| x3 | gmatch tail, resized fixture (needle a^1000, tail a^30000, c1 `4 + 31000×1003` = 31,093,004): **exact match 1..1001 at load**, frame `it()` **20/20 contained**, **0.452 / 0.396 ms per frame**; lazy-true variant **20/20**, **0.412 / 0.421 ms per frame** |
+| x7 | FIX6 fidelity: **21/21 exact**, 0 errors, 0 quota errors |
+| s, v6, w8 | **94/94**, **9/9**, **11/11** — 0 errors, 0 quota errors (w8 pattern needle now 25M at load, still < 50M) |
+| rest a–x | unchanged shape, all passing (u1 `instr_last` 18,862,146 identical; u5 32.50 / 32.45 ms per frame, 0 quota errors; x4 cap 0.391 / 0.395 + find loop 40.7 / 40.9 + creation loop 14.2 / 14.1; x5 single exact 4.26 / 3.55, loop 2/frame 6.87 / 6.77; x6 sort 33.3 / 33.2, `%q` 59.9 / 59.0; w7 single exact 6.03 / 5.65, loop 2/frame) |
+
+**Socket proof** (`socket-node.mjs`, NOT modified): PASS, exit 0 —
+`{"sandbox_ok":1,"surface_ok":1,"gc_skipped":0,"host_live":0}`.
+
+**Wave-2 regression** (`proof-node.mjs`): counter 0→**601** / 600
+frames, `sandbox_ok=1`, `libs_ok=1`, baseline 234.7 ms / callback
+0.381 ms per frame.
+
+**Socket E2E** (arcade, `FORK_WEB_DIR` = this worktree): PASS exit 0,
+2 runs — pingMs 796.1 / 796.0, bwMs 144.1 / 144.2, counters hostSent
+478, hostRecv 275912, guestSent 275912, guestRecv 478, hostEof 2,
+errors 0, reconnect 16/15/15/16 exact in both runs.
+
+**Honest scope notes**: (1) the conservative worst case widens again
+— a long literal behind a can-empty prefix is now charged the full
+`F × #pattern` (w8's pattern needle 25M at load, rejectable in a
+frame; x3's fixture resized and stated). (2) The scaled y shapes are
+the most matcher work a fitting charge can buy by construction
+(~90–95% of budget); their measured ms/frame and loadMs above are
+the residual-overshoot evidence, and zero quota errors means the
+forced post-delegation clock read never tripped.
+
 ## Third-party attribution (MIT)
 
 
@@ -1532,10 +1617,11 @@ source comment at the adapted functions.
   partition term of the segment it closes even when the frontier's own
   set would succeed at many endpoints. **Since FIX6 the worst case is
   wider in four more places**: a long literal run behind a can-empty
-  quantifier prefix is charged `F × #pattern/4` even when the one true
+  quantifier prefix is charged `F × #pattern` (divisor 1 since FIX7)
+  even when the one true
   match would compare cleanly (the proof's x7 pins the small/anchored
   passing sides; w8's 5000-byte PATTERN needle passes a load at
-  `5000×5000/4` = 6.25M but the same call is now legitimately
+  `5000×5000` = 25M but the same call is now legitimately
   rejectable in a 5M frame); a pattern find/match/gsub/gmatch over a
   subject larger than 1 MiB is rejected outright (a documented Family
   Mode cap, like the 16384-byte pattern cap — plain find is exempt);

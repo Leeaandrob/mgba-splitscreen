@@ -39,8 +39,7 @@
 // quantifier prefix ("b*"..a^5000.."b" over a^100000) recursively
 // compared ~5000 items at every start and ran 2.85 s/frame, 11.4 s at
 // load, while the old qmax==0 literal gate never fired; the pattern
-// literal divisor is now 4 (the recursive matcher is ~9x slower per
-// compare than lmemfind; plain find keeps /16), counted over the GATE
+// literal term is F*plen counted over the GATE
 // item — the first mandatory CHAR item after skipping leading
 // captures/frontiers/can-empty quantifiers, with a blocker or no gate
 // meaning every start is a candidate; gmatch amortizes the full
@@ -57,7 +56,16 @@
 // max string length over ALL elements (the 3-element sample was
 // evadable with short strings at exactly the sampled indices); and
 // string.format charges string arguments at /2 when the format has a
-// valid %q conversion). Synthetic scripts
+// valid %q conversion), plus the FIX7 calibration (y: FIX6 charged the
+// literal term at F*plen/4, which contained the x1 probe but not a
+// shape scaled TO the budget — F*plen just under 4x the budget charged
+// just under the budget and burned F*plen recursive item steps,
+// 120-177 ms per frame / 1469 ms at load against 50/500 ms deadlines;
+// the divisor is now 1, ~1 item step per charged unit, so the most
+// work a fitting charge can buy is ~28 ms in a frame and ~285 ms at
+// load — scenario y pins exactly that scaled shape, b?/b-/(b*)
+// variants, frame and load, find/match/gsub, with zero quota errors
+// as the deadline proof; plain find keeps /16). Synthetic scripts
 // only, no ROM.
 //
 // Any failed assertion throws; the runner reports the error and exits nonzero.
@@ -2065,7 +2073,9 @@ export async function runQuotaProof(Module, syntheticSource) {
       // plain find, pattern find, match, gsub and the gmatch first
       // iteration. lmemfind and the literal matcher compare up to the
       // WHOLE needle at every candidate start (F = 100000 candidates),
-      // so the honest charge is 100000*10001/16 = 62,506,250 > 5M — every
+      // so the honest charge is 100000*10001/16 = 62,506,250 > 5M for
+      // plain find and 100000*10001 = 1,000,100,000 for the pattern
+      // variants since FIX7 (divisor 1) — every
       // variant must be rejected up front (was 344-372 ms per plain call
       // at zero charge; the pattern/gsub/gmatch variants of the same
       // shape measured up to ~1 s per call on this machine).
@@ -2096,7 +2106,7 @@ export async function runQuotaProof(Module, syntheticSource) {
         expect(ms20 < 2000, 'scenario w6: contained (was 344-372 ms per plain call, uncharged)', { ms20 });
         result.scenarios.w6_literal_full_width = {
           probe: 'rotate plain find / pattern find / match / gsub / gmatch-first of a^10000 b over a^100000',
-          charge: '100000 * 10001 / 16 = 62,506,250 > 5M',
+          charge: 'plain 100000*10001/16 = 62,506,250; pattern 100000*10001 = 1,000,100,000; both > 5M',
           quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
         };
       }
@@ -2106,7 +2116,7 @@ export async function runQuotaProof(Module, syntheticSource) {
       // (i) One find per frame: the charge is base + the 2,097,152-unit
       // analysis charge (FIX6: plen*128, raised from plen*64) + the FIX6
       // no-gate literal term (all items can-empty: no gate item, so
-      // F = nEff = 3 and the term is 3*16384/4 = 12,288) + a linear term
+      // F = nEff = 3 and the term is 3*16384 = 49,152 since FIX7) + a linear term
       // of 0 — every call must SUCCEED with the exact result and be FAST
       // (the estimator's bitmap scan is generation-tracked AND, since
       // FIX6, 64-bit-word-wise with a superset skip; it alone cost ~31
@@ -2137,7 +2147,7 @@ export async function runQuotaProof(Module, syntheticSource) {
         expect(readGlobal('w7_ok') === 1,
           'scenario w7 (single): the cap pattern must still match exactly 1..3', { w7ok: readGlobal('w7_ok') });
         expect(quotaErrors === 0 && errors === 0,
-          'scenario w7 (single): one find per frame must fit the budget (analysis 2,097,152 + base ~1025 + literal 12,288 + term 0)',
+          'scenario w7 (single): one find per frame must fit the budget (analysis 2,097,152 + base ~1025 + literal 49,152 + term 0)',
           { quotaErrors, errors });
         expect(ms20 < 300,
           'scenario w7 (single): 20 cap-pattern finds must be fast (measured ~6.5 ms/frame after FIX5; the estimator alone was ~31 ms/frame before)',
@@ -2189,8 +2199,9 @@ export async function runQuotaProof(Module, syntheticSource) {
       // ordinary words (%a+%f[%A] over "hello "), a short anchored
       // partition closed by a frontier (^a*a*%f[%s] over "aaa "), and a
       // frontier gsub word shape. Literal-legit: a 5000-byte needle that
-      // actually matches over a 5000-byte subject (charge
-      // 5000*5000/16 = 1.56M < 5M, plain AND pattern find, exact
+      // actually matches over a 5000-byte subject (plain charge
+      // 5000*5000/16 = 1.56M, pattern charge 5000*5000 = 25M since
+      // FIX7 — both < the 50M load budget, exact
       // 1..5000), and a long failing needle over a subject with zero
       // first-byte candidates (exact nil, plain AND pattern).
       {
@@ -2272,10 +2283,10 @@ export async function runQuotaProof(Module, syntheticSource) {
       //    over the all-'a' subject (a 3-unit term) while every start
       //    recursively compares ~5000 literal items: 2.85 s per frame,
       //    11.4 s at load. The literal term now applies to every
-      //    unanchored pattern at F*plen/4 over the GATE item (here
-      //    100000*5003/4 = 125M: containing the 5M frame budget AND the
-      //    50M load budget — /16 = 31M would pass the load budget and
-      //    burn); plain find keeps F*plen/16; gmatch pays the full
+      //    unanchored pattern over the GATE item (FIX6 at F*plen/4 =
+      //    125M here; FIX7 at F*plen = 500.3M after the scaled-to-
+      //    budget re-review — see scenario y); plain find keeps
+      //    F*plen/16; gmatch pays the full
       //    first-iteration charge once per invocation (a serial in the
       //    engine context), so the match-then-failing-tail iterator trips
       //    up front in every later frame.
@@ -2300,7 +2311,7 @@ export async function runQuotaProof(Module, syntheticSource) {
       // x1: literal+quantifier frame. big = a^100000, pat = "b*"..a^5000.."b"
       // built at load; the frame callback rotates find/match/gsub and the
       // gmatch first iteration. Every call is rejected up front
-      // (literalTerm = 100000*5003/4 = 125,075,000 > 5M; the fcap
+      // (literalTerm = 100000*5003 = 500,300,000 > 5M since FIX7; the fcap
       // early-stop saturates it long before the count scan finishes).
       {
         restartWith([
@@ -2331,13 +2342,13 @@ export async function runQuotaProof(Module, syntheticSource) {
         expect(ms20 < 2000, 'scenario x1: contained (was 2.85 s per frame)', { ms20 });
         result.scenarios.x1_literal_quantifier_frame = {
           probe: 'rotate find/match/gsub/gmatch-first of b*..a^5000..b over a^100000, DEFAULT quota',
-          literalCharge: '100000 * 5003 / 4 = 125,075,000 > 5M',
+          literalCharge: '100000 * 5003 = 500,300,000 > 5M (FIX7 divisor 1)',
           quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
         };
       }
 
       // x2: the load-time variant — the top-level find of the x1 shape in
-      // the chunk. The charge (125M) exceeds the 50M load budget, so the
+      // the chunk. The charge (500.3M since FIX7) exceeds the 50M load budget, so the
       // load fails contained, fast, and the host stays alive (was 11.4 s).
       {
         const t0 = performance.now();
@@ -2369,21 +2380,25 @@ export async function runQuotaProof(Module, syntheticSource) {
 
       // x3: the gmatch match-then-failing-tail shape. The iterator is
       // created and its FIRST iteration taken at load: the match is exact
-      // (1..5001) and the c1 charge fits the 50M load budget. The frame
+      // (1..1001) and the c1 charge fits the 50M load budget. The frame
       // callback calls it() again — a NEW invocation (a fresh serial), so
       // the FIX6 per-invocation amortization re-charges c1 and trips up
       // front, before the failing tail scan (~0.9 s uncontained) can burn.
-      // Fixture note (adjusted, and said so): the mandated a^100000 tail
-      // would make c1 = (5000+100000)*5003/4 = 131M > the 50M LOAD budget,
-      // so the load itself would fail before the first iteration ever ran;
-      // the tail is sized to 30000 so c1 = 35000*5003/4 = 43.8M fits the
-      // load budget while still tripling the 5M frame budget — the
-      // scenario's intent (match at load, tail contained per frame) is
-      // preserved exactly.
+      // Fixture note (adjusted twice, and said so): the mandated
+      // a^100000 tail would make c1 exceed the 50M LOAD budget, so the
+      // load itself would fail before the first iteration ever ran.
+      // FIX6 sized the tail to 30000 (c1 = 35000*5003/4 = 43.8M); at
+      // the FIX7 divisor 1 that is 175M, again over the load budget,
+      // so the needle is now a^1000 with the a^30000 tail kept:
+      // c1 = 31000*1003 = 31,093,000 fits the load budget while still
+      // sextupling the 5M frame budget, and the uncontained failing
+      // tail scan is ~30M item steps (~170 ms) — the scenario's
+      // intent (match at load, tail contained per frame) is preserved
+      // exactly.
       {
         const x3Script = (skipLoadIteration) => [
-          's3 = string.rep("a", 5000) .. "b" .. string.rep("a", 30000)',
-          'p3 = "b*" .. string.rep("a", 5000) .. "b"',
+          's3 = string.rep("a", 1000) .. "b" .. string.rep("a", 30000)',
+          'p3 = "b*" .. string.rep("a", 1000) .. "b"',
           'it3 = s3:gmatch(p3)',
           ...(skipLoadIteration ? [] : [
             'local m = it3()             -- exact first match at load; c1 fits the load budget',
@@ -2396,8 +2411,8 @@ export async function runQuotaProof(Module, syntheticSource) {
           ...x3Script(),
         ].join('\n'));
         expect(rc === 0, 'scenario x3: the gmatch-tail script should load', { rc });
-        expect(readGlobal('x3_len') === 5001,
-          'scenario x3: the first match at load must be exact (1..5001)',
+        expect(readGlobal('x3_len') === 1001,
+          'scenario x3: the first match at load must be exact (1..1001)',
           { x3len: readGlobal('x3_len') });
         const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
         const ms20 = runFrames(20);
@@ -2410,9 +2425,9 @@ export async function runQuotaProof(Module, syntheticSource) {
         expect(code === ERR.QUOTA_INSTR, 'scenario x3: error code should be quota-instructions', { code });
         expect(ms20 < 2000, 'scenario x3: contained, fast', { ms20 });
         result.scenarios.x3_gmatch_tail = {
-          probe: 'gmatch of b*..a^5000..b over a^5000 b a^30000: first iteration at load, it() per frame',
-          fixtureNote: 'tail sized to 30000 (a^100000 would make c1 = 131M > the 50M load budget and fail the load itself)',
-          c1Charge: '4 + 35000*5003/4 = 43,776,254 (fits 50M load, trips 5M frame)',
+          probe: 'gmatch of b*..a^1000..b over a^1000 b a^30000: first iteration at load, it() per frame',
+          fixtureNote: 'needle a^1000, tail a^30000 (FIX7 divisor 1: the FIX6 fixture c1 = 175M would fail the load itself)',
+          c1Charge: '4 + 31000*1003 = 31,093,004 (fits 50M load, trips 5M frame)',
           firstMatchLen: readGlobal('x3_len'),
           quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
         };
@@ -2817,7 +2832,111 @@ export async function runQuotaProof(Module, syntheticSource) {
       }
     }
 
-    result.asserts = 'all scenarios a-x passed';
+
+    // ---- y. FIX7: scaled-to-budget literal calibration (divisor 1) ----
+    {
+      // The FIX7 re-review HOLD: at the FIX6 divisor /4 an attacker
+      // scales the literal shape TO the budget — F*plen just under 4x
+      // the budget charges just under the budget and burns F*plen
+      // recursive item steps: 120-177 ms per frame, 1469 ms at load
+      // (deadlines 50/500 ms). At divisor /1 the same sizing buys the
+      // most matcher work a fitting charge can buy: subject a^100000
+      // (F = 100000, gate = first mandatory 'a'), needle sized so the
+      // literal charge is ~90-95% of the budget. Zero quota errors is
+      // itself the deadline proof — the pattern wrappers force a
+      // post-delegation clock read, so a >50 ms frame or >500 ms load
+      // would surface as a quota time error. Variants b? / b- / (b*)
+      // (can-empty quantifier / lazy / capture-wrapped star) plus b*,
+      // operations find/match/gsub, frame and load.
+
+      // y1: frame scaled. plen 45/45/47/45, literal 4.5M/4.5M/4.7M/
+      // 4.5M; + analysis plen*128 + scanCharge 50000 + base ~6253, all
+      // < 5M. Real work ~4.3M item steps per frame (~25 ms expected).
+      {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'big = string.rep("a", 100000)',
+          'pats = { "b?" .. string.rep("a", 42) .. "b",'
+          + ' "b-" .. string.rep("a", 42) .. "b",'
+          + ' "(b*)" .. string.rep("a", 42) .. "b",'
+          + ' "b*" .. string.rep("a", 42) .. "b" }',
+          'y_exact = 0',
+          'callbacks:add("frame", function()',
+          '  local v = (frame_n or 0) + 1',
+          '  frame_n = v',
+          '  local pat = pats[(v - 1) % 4 + 1]',
+          '  local op = (v - 1) % 3',
+          '  if op == 0 then',
+          '    if big:find(pat) == nil then y_exact = y_exact + 1 end',
+          '  elseif op == 1 then',
+          '    if string.match(big, pat) == nil then y_exact = y_exact + 1 end',
+          '  else',
+          '    local g, n = string.gsub(big, pat, "x")',
+          '    if n == 0 and #g == 100000 then y_exact = y_exact + 1 end',
+          '  end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const hostFrames = readGlobal('host_frames');
+        const exact = readGlobal('y_exact');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const errors = stat(STAT.ERROR_COUNT) - errBefore;
+        expect(hostFrames >= 20, 'scenario y1: frames must keep advancing', { hostFrames });
+        expect(exact === 20, 'scenario y1: every scaled call must return the exact nil/0 result', { exact });
+        expect(quotaErrors === 0 && errors === 0,
+          'scenario y1: a scaled-to-budget call must fit the frame budget AND deadline (was 120-177 ms/frame at /4)',
+          { quotaErrors, errors });
+        expect(ms20 < 1000, 'scenario y1: inside the 50 ms/frame deadline', { ms20 });
+        result.scenarios.y1_scaled_frame = {
+          probe: 'rotate b?/b-/(b*)/b* .. a^42 .. b over a^100000, find/match/gsub, DEFAULT quota',
+          literalCharge: '100000*45 = 4,500,000 ((b*) 100000*47 = 4,700,000) of 5M',
+          exact, quotaErrors, errors, hostFrames, ms20, msPerFrame: ms20 / 20,
+        };
+      }
+
+      // y2: load scaled. Three top-level loads, one per op, rotating
+      // the mandated variants; plen 453/453/455, literal 45.3M/45.3M/
+      // 45.5M + analysis ~58k + scan 50k + base + rep charges < 50M.
+      // Real work ~45M item steps per load (~260 ms expected).
+      {
+        const loads = [
+          ['find', 'b?', 'y2_ok = (big:find(pat) == nil) and 1 or 0'],
+          ['match', 'b-', 'y2_ok = (string.match(big, pat) == nil) and 1 or 0'],
+          ['gsub', '(b*)', 'local g, n = string.gsub(big, pat, "x") y2_ok = (n == 0 and #g == 100000) and 1 or 0'],
+        ];
+        const y2 = {};
+        for (const [op, prefix, tail] of loads) {
+          const patExpr = prefix === '(b*)'
+            ? '"(b*)" .. string.rep("a", 450) .. "b"'
+            : `"${prefix}" .. string.rep("a", 450) .. "b"`;
+          const t0 = performance.now();
+          const rc = restart([
+            'local big = string.rep("a", 100000)',
+            `local pat = ${patExpr}`,
+            tail,
+          ].join('\n'));
+          const loadMs = performance.now() - t0;
+          const ok = readGlobal('y2_ok');
+          expect(rc === 0, `scenario y2 (${op}): the scaled load must fit the load budget`, { rc, loadMs });
+          expect(ok === 1, `scenario y2 (${op}): exact nil/0 result`, { ok });
+          expect(loadMs < 500,
+            `scenario y2 (${op}): inside the 500 ms load deadline (was 1469 ms at /4)`,
+            { loadMs });
+          y2[op] = { variant: prefix, loadRc: rc, loadMs, exact: ok };
+        }
+        expect(load('y2_after = 5') === 0,
+          'scenario y2: a good load must succeed right after (host alive)');
+        result.scenarios.y2_scaled_load = {
+          probe: 'top-level find(b?)/match(b-)/gsub((b*)) of prefix..a^450..b over a^100000 (load budget 50M/500 ms)',
+          literalCharge: '100000*453 = 45,300,000 ((b*) 100000*455 = 45,500,000) of 50M',
+          loads: y2,
+        };
+      }
+    }
+
+    result.asserts = 'all scenarios a-y passed';
     return result;
   } finally {
     if (watchdog) clearTimeout(watchdog);
