@@ -42,6 +42,12 @@ struct mScriptCallbackInfo {
 	const char* callback;
 	uint32_t id;
 	bool oneshot;
+	/* "start"-only lifecycle (see mScriptContextTriggerCallback): a handler
+	 * is born pending, is marked delivered right before it runs, and goes
+	 * back to pending when the core detaches, so every attach epoch runs it
+	 * exactly once per natural fire (load/attach) and explicit fires remain
+	 * host-driven. */
+	bool startPending;
 };
 
 static void _engineContextDestroy(void* ctx) {
@@ -111,6 +117,7 @@ void mScriptContextInit(struct mScriptContext* context) {
 	context->constants = NULL;
 	HashTableInit(&context->docstrings, 0, NULL);
 	context->threadDepth = 0;
+	context->callbackBatchDepth = 0;
 }
 
 void mScriptContextDeinit(struct mScriptContext* context) {
@@ -247,7 +254,148 @@ void mScriptContextDisownWeakref(struct mScriptContext* context, uint32_t weakre
 	poolEntry->refs = mSCRIPT_VALUE_UNREF;
 }
 
+#ifdef USE_LUA
+/* Callback-batch notification: the engine layer (currently Lua) keeps ONE
+ * aggregate CPU budget per outermost mScriptContextTriggerCallback, shared
+ * by every callback of the event and by nested triggers (emu:runFrame inside
+ * a frame callback joins the running batch). No-ops for non-Lua engines. */
+static void _engineBeginCallbackBatch(const char* key, void* value, void* user) {
+	UNUSED(key);
+	UNUSED(user);
+	mScriptEngineLuaBeginCallbackBatch(value);
+}
+
+static void _engineEndCallbackBatch(const char* key, void* value, void* user) {
+	UNUSED(key);
+	UNUSED(user);
+	mScriptEngineLuaEndCallbackBatch(value);
+}
+#endif
+
+/* Dispatch "start" handlers. Natural fires (a load while attached, an attach
+ * transition) deliver only handlers still pending for this attach epoch and
+ * mark them delivered BEFORE invoking (exactly-once even when the handler
+ * errors); an explicit host-driven fire (all=true) runs every handler and
+ * also marks pending ones delivered. Handlers registered during the dispatch
+ * are not in the snapshot, so they stay pending for the next natural or
+ * explicit fire — no dispatch loop. Ids are snapshotted (not the live table)
+ * so a handler removing another "start" handler is safe; a removed handler
+ * is skipped. A delivered oneshot skipped by a natural fire is neither run
+ * nor removed. */
+static void _mScriptDispatchStart(struct mScriptContext* context, struct Table* table, struct mScriptList* args, bool all) {
+	struct UInt32List ids;
+	UInt32ListInit(&ids, 0);
+
+	struct TableIterator iter;
+	if (TableIteratorStart(table, &iter)) {
+		do {
+			struct mScriptCallbackInfo* info = TableIteratorGetValue(table, &iter);
+			if (!info->startPending && !all) {
+				continue;
+			}
+			info->startPending = false;
+			*UInt32ListAppend(&ids) = info->id;
+		} while (TableIteratorNext(table, &iter));
+	}
+
+	size_t i;
+	for (i = 0; i < UInt32ListSize(&ids); ++i) {
+		uint32_t id = *UInt32ListGetPointer(&ids, i);
+		struct mScriptCallbackInfo* info = TableLookup(&context->callbackId, id);
+		if (!info) {
+			continue; /* removed by an earlier handler this round */
+		}
+		struct mScriptValue* fn = mScriptContextAccessWeakref(context, info->fn);
+		if (fn) {
+			struct mScriptFrame frame;
+			mScriptFrameInit(&frame);
+			if (args) {
+				mScriptListCopy(&frame.stack, args);
+			}
+			mScriptContextInvoke(context, fn, &frame);
+			mScriptFrameDeinit(&frame);
+		}
+		if (info->oneshot) {
+			mScriptContextRemoveCallback(context, id);
+		}
+	}
+	UInt32ListDeinit(&ids);
+}
+
+static void _mScriptTriggerCallbackInternal(struct mScriptContext* context, const char* callback, struct mScriptList* args, bool all) {
+	struct Table* table = HashTableLookup(&context->callbacks, callback);
+	if (!table) {
+		return;
+	}
+
+	/* One batch per outermost trigger: nested mScriptContextTriggerCallback
+	 * calls (emu:runFrame inside a callback) join the running batch instead
+	 * of resetting its aggregate budget. */
+	bool outermost = context->callbackBatchDepth == 0;
+	if (outermost) {
+		context->callbackBatchDepth = 1;
+#ifdef USE_LUA
+		HashTableEnumerate(&context->engines, _engineBeginCallbackBatch, NULL);
+#endif
+	}
+
+	if (strcmp(callback, "start") == 0) {
+		_mScriptDispatchStart(context, table, args, all);
+	} else {
+		struct TableIterator iter;
+		if (TableIteratorStart(table, &iter)) {
+			struct UInt32List oneshots;
+			UInt32ListInit(&oneshots, 0);
+			do {
+				struct mScriptFrame frame;
+				struct mScriptCallbackInfo* info = TableIteratorGetValue(table, &iter);
+				struct mScriptValue* fn = mScriptContextAccessWeakref(context, info->fn);
+				if (fn) {
+					mScriptFrameInit(&frame);
+					if (args) {
+						mScriptListCopy(&frame.stack, args);
+					}
+					mScriptContextInvoke(context, fn, &frame);
+					mScriptFrameDeinit(&frame);
+				}
+
+				if (info->oneshot) {
+					*UInt32ListAppend(&oneshots) = info->id;
+				}
+			} while (TableIteratorNext(table, &iter));
+
+			size_t i;
+			for (i = 0; i < UInt32ListSize(&oneshots); ++i) {
+				mScriptContextRemoveCallback(context, *UInt32ListGetPointer(&oneshots, i));
+			}
+			UInt32ListDeinit(&oneshots);
+		}
+	}
+
+	if (outermost) {
+#ifdef USE_LUA
+		HashTableEnumerate(&context->engines, _engineEndCallbackBatch, NULL);
+#endif
+		context->callbackBatchDepth = 0;
+	}
+}
+
 void mScriptContextTriggerCallback(struct mScriptContext* context, const char* callback, struct mScriptList* args) {
+	_mScriptTriggerCallbackInternal(context, callback, args, false);
+}
+
+void mScriptContextFireAllCallbacks(struct mScriptContext* context, const char* callback, struct mScriptList* args) {
+	/* Host-driven fire of every handler of an event regardless of pending
+	 * state (the explicit "start" wakeup: pending handlers are marked
+	 * delivered too). For events without pending semantics this is
+	 * identical to mScriptContextTriggerCallback. */
+	_mScriptTriggerCallbackInternal(context, callback, args, true);
+}
+
+void mScriptContextResetPendingCallbacks(struct mScriptContext* context, const char* callback) {
+	/* All handlers of the event go back to pending (the detach side of the
+	 * "start" exactly-once-per-attach-epoch contract: a reattach re-fires
+	 * each handler once). */
 	struct Table* table = HashTableLookup(&context->callbacks, callback);
 	if (!table) {
 		return;
@@ -256,32 +404,10 @@ void mScriptContextTriggerCallback(struct mScriptContext* context, const char* c
 	if (!TableIteratorStart(table, &iter)) {
 		return;
 	}
-
-	struct UInt32List oneshots;
-	UInt32ListInit(&oneshots, 0);
 	do {
-		struct mScriptFrame frame;
 		struct mScriptCallbackInfo* info = TableIteratorGetValue(table, &iter);
-		struct mScriptValue* fn = mScriptContextAccessWeakref(context, info->fn);
-		if (fn) {
-			mScriptFrameInit(&frame);
-			if (args) {
-				mScriptListCopy(&frame.stack, args);
-			}
-			mScriptContextInvoke(context, fn, &frame);
-			mScriptFrameDeinit(&frame);
-		}
-
-		if (info->oneshot) {
-			*UInt32ListAppend(&oneshots) = info->id;
-		}
+		info->startPending = true;
 	} while (TableIteratorNext(table, &iter));
-
-	size_t i;
-	for (i = 0; i < UInt32ListSize(&oneshots); ++i) {
-		mScriptContextRemoveCallback(context, *UInt32ListGetPointer(&oneshots, i));
-	}
-	UInt32ListDeinit(&oneshots);
 }
 
 static uint32_t mScriptContextAddCallbackInternal(struct mScriptContext* context, const char* callback, struct mScriptValue* fn, bool oneshot) {
@@ -308,6 +434,9 @@ static uint32_t mScriptContextAddCallbackInternal(struct mScriptContext* context
 	HashTableIteratorLookup(&context->callbacks, &iter, callback);
 	info->callback = HashTableIteratorGetKey(&context->callbacks, &iter);
 	info->oneshot = oneshot;
+	/* "start" handlers are born pending for the current attach epoch (see
+	 * struct mScriptCallbackInfo). */
+	info->startPending = strcmp(callback, "start") == 0;
 	if (fn->type->base == mSCRIPT_TYPE_WRAPPER) {
 		fn = mScriptValueUnwrap(fn);
 	}

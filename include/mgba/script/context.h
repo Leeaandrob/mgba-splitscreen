@@ -37,6 +37,11 @@ struct mScriptContext {
 	struct mScriptValue* constants;
 	struct Table docstrings;
 	int threadDepth;
+	/* Nesting depth of mScriptContextTriggerCallback. An outermost trigger
+	 * (a "frame", "start", "keysRead", ... event) opens one callback batch
+	 * for the engines' aggregate CPU budget; nested triggers (e.g.
+	 * emu:runFrame inside a callback) join the running batch. */
+	int callbackBatchDepth;
 };
 
 struct mScriptEngine2 {
@@ -95,7 +100,23 @@ void mScriptContextDisownWeakref(struct mScriptContext*, uint32_t weakref);
 void mScriptContextExportConstants(struct mScriptContext* context, const char* nspace, struct mScriptKVPair* constants);
 void mScriptContextExportNamespace(struct mScriptContext* context, const char* nspace, struct mScriptKVPair* value);
 
+/* Fire the named event's callbacks. For "start" (the only event with
+ * pending semantics) a natural fire delivers only handlers still pending
+ * for the current attach epoch — pending handlers are marked delivered
+ * before they run, so each runs exactly once per epoch even if it errors,
+ * and handlers registered during the dispatch stay pending for the next
+ * fire. Every outermost trigger opens one callback batch (see struct
+ * mScriptContext). */
 void mScriptContextTriggerCallback(struct mScriptContext*, const char* callback, struct mScriptList* args);
+/* Host-driven fire of EVERY handler of the named event, regardless of
+ * pending state (the explicit "start" wakeup; pending handlers are marked
+ * delivered). For events without pending semantics this is identical to
+ * mScriptContextTriggerCallback. */
+void mScriptContextFireAllCallbacks(struct mScriptContext*, const char* callback, struct mScriptList* args);
+/* Mark every handler of the named event pending again (the detach side of
+ * the "start" exactly-once-per-attach-epoch contract: the next attach or
+ * natural fire re-delivers each handler once). */
+void mScriptContextResetPendingCallbacks(struct mScriptContext*, const char* callback);
 uint32_t mScriptContextAddCallback(struct mScriptContext*, const char* callback, struct mScriptValue* value);
 uint32_t mScriptContextAddOneshot(struct mScriptContext*, const char* callback, struct mScriptValue* value);
 void mScriptContextRemoveCallback(struct mScriptContext*, uint32_t cbid);
