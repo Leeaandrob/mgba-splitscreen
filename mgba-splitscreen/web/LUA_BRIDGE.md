@@ -261,7 +261,51 @@ Every Lua engine context in this fork is bounded (engine side:
     31M literal c1) or the segment term is tiny against the budget
     (v6 date ~13,500 × `W` 19; x7 anchored `^b*`+`a^5000` segment
     2 × `W` 5003); small patterns pay `W`× more segment charge
-    (`a*a*c` ×5), documented conservative worst case. The capture
+    (`a*a*c` ×5), documented conservative worst case. **Since FIX10
+    the product's attempt width is `max(W, B)`**, where `B`
+    (balanceScanWidth) is the subject-derived longest span a `%b`
+    matchbalance scan can walk in this subject: `W` priced a `%b`
+    item at its 4 pattern bytes, but the scan walks the balanced
+    CONTENT, which the balance term cannot see (it only runs over
+    open/close bytes) — `^a*a*%b()z` over `a`^450 `(` `c`^400000 `)`
+    charged partitions `binomial(452,2)` = 101,926 × balance runs 4
+    × `W` 9 = 3,669,336, fitting the frame budget, while the 451
+    splits reaching `(` each rescanned the 400,002-byte span:
+    **119 ms/frame** measured pre-FIX10 (count-3 segment
+    `^a*a*a*%b()z` over `a`^60, **484 ms**; load-scaled `a`^1400
+    `(` `c`^900000 unclosed, **823 ms** at load under a fitting
+    17,677,818 charge; gmatch `a*a*%b()z` first iteration,
+    **492 ms**). `B` is computed exactly per distinct `%b` pair —
+    one charged subject scan per pair, at most 8 pairs (stack
+    matching for open≠close, largest occurrence gap for
+    open==close, unmatched opens scan to the end; more than 8
+    distinct pairs, or a failed stack allocation, falls back to
+    the conservative `nEff − firstOpenPos` bound in one scan, never
+    saturating) — so `B` = 400,002 on the probe and the product
+    charges 407,704 × 400,002 = 163,082,415,408, rejected in the
+    precharge. Exactness is the fidelity side: a legitimate
+    `^a*a*%b()` over `a`^10 `(` `c`^40 `)` plus 100,000 trailing
+    bytes has `B` = 42 and passes exactly (an `nEff`-conservative
+    width would reject it), and a gmatch over repeated small
+    balanced blocks keeps `B` at the block span (proof ab5-fit).
+    The literal term stays `F × W` — `F` already counts candidate
+    starts and the balance run term prices that dimension, so
+    `F × B` would double-count and reject legitimate unanchored
+    `%b`; the segment partitions are the multiplier that re-walks
+    the same span. A `B/16` linear floor prices one bare balance
+    scan after the product/max, never multiplied by it. The gmatch
+    per-iteration term carries the same `max(W, B)` factor, with
+    its balance floor `max(Rb, B)/16` applied after the product
+    (audit: it previously priced a `%b` iteration at `Rb/16` = 0
+    over `(c^400000)`, `Rb` being only the open/close run).
+    Capture-`%b` + backreference audit: a backreference to a
+    capture containing `%b` re-compares up to the capture length,
+    whose invisible part is bounded by `B` (`W` already adds the
+    capture's mandatory minimum, `%b` contributing 2), so
+    scan + compare is at most ~2`B` per reaching split against
+    partitions × `B` charged, partitions ≥ reaching splits, and
+    scan/memcmp bytes run far faster than the recursive item steps
+    `W` is calibrated on (proof ab4/ab6 pin both sides). The capture
     lengths come from a single O(#items) walk that runs only when
     the pattern has a backreference (no-backref patterns keep
     `W = #pattern` exactly): every frame tracks BOTH a maximum and a
@@ -1095,6 +1139,55 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
     `^a*a*a^40b` over `a`^42b, `^a*a*a^34%f[%b]b` over `a`^36b,
     `a*a*c` over "aac", date `(%d+)-(%d+)-(%d+)` exact.
 
+- **ab. segment × balance-scan width product (FIX10)** — the
+  re-review HOLD: the FIX9 product priced a `%b` item at its 4
+  pattern bytes while matchbalance walks the balanced content,
+  invisible to the balance term's open/close runs. `^a*a*%b()z`
+  over `a`^450 `(` `c`^400000 `)` fit the frame budget at
+  3,669,336 and ran **119 ms/frame**; count-3 **484 ms**;
+  load-scaled **823 ms**; gmatch first iteration **492 ms** (all
+  measured pre-FIX10 on this machine). FIX10 composes
+  `term = max(segmentTerm × max(W, B), F × W)` with `B` the exact
+  subject-derived balance-scan width (≤ 8 pairs scanned/charged,
+  fallback `nEff − firstOpenPos`), a `B/16` floor after the
+  product, and the same factor in the gmatch per-iteration term:
+  - **ab1** HOLD shape frame containment: 20/20 quota errors,
+    pre-delegation rejection (product 163,082,415,408);
+  - **ab2** load containment, HOLD shape and load-scaled
+    `a`^1400 `(` `c`^900000 unclosed (product
+    1,767,783,764,202; old charge 17,677,818 fit the load budget):
+    `rc -4` each, fast, good load after;
+  - **ab3** count-3 segment `^a*a*a*%b()z` over `a`^60
+    `(` `c`^400000 `)` frame+load containment (product
+    63,537,917,688; old 1,588,440 fit the frame budget);
+  - **ab4** scaled FITTING frame+load: `^a*a*%b()z` over `a`^450
+    `(` `c`^10 `)` (407,704 × `B` 12 = 4,892,448 of 5M) 20/20
+    exact, zero quota errors; over `a`^1400 at load
+    (3,928,404 × 12 = 47,140,848 of 50M) loads `rc 0` exact;
+  - **ab5** gmatch audit: first-iteration containment in frames
+    (20/20 quota) and at load (creation fits, first iteration
+    trips; c1 product 95,306,876,532, old max with the literal
+    term 3,200,496 fit), plus a scaled FITTING iterator over
+    8 × `a`^10 `(` `c`^40 `)` — 8 exact matches of 52 bytes in
+    one frame, c1 109,824 × `B` 42 = 4,612,608 of 5M and
+    c2/itTerm 66 × 42 = 2,772 per later iteration (`B` exact at
+    the 42-byte block span, not the 416-byte subject — an `nEff`
+    width would charge 45.7M and reject);
+  - **ab6** capture-`%b` + backreference audit:
+    `^a*a*(%b())%1z` over `a`^60 `(c^450000)(c^450000)`
+    frame+load containment (product 125,090,205,954; old
+    × `W` 16 = 4,447,632 fit the frame budget, `W` adding only
+    the capture minimum 2), plus capture-before-segment
+    `(%b())a*a*%1z` at load (product 142,960,235,376; old
+    5,083,008 fit the load budget — no suffix-position tracking);
+  - **ab7** legitimate segment+`%b` fidelity, frame callback,
+    zero errors, 12 exact checks: small span with 100,000
+    trailing bytes (the shape an `nEff` width rejects),
+    unanchored segment+`%b`, capture-`%b` backrefs (plain and
+    with mandatory suffix), gmatch `%b()` lengths, `%b[]`,
+    nested `%b`, no-open nil, depth-100 nesting, open==close
+    `%baa`, multiple pairs, and 9 pairs on the fallback bound.
+
 The wave-2 proof (`proof.mjs` family) continues to run unchanged as a
 regression gate.
 
@@ -1871,6 +1964,75 @@ returned); the FIX9 charge on that shape is +63 units (segment floor
 1 × `W` 64) and the suite passed a–aa on the two gate runs above
 and again on a fifth run under load average ~19.
 
+## FIX10 measured gate run (2026-12-29, same machine/toolchain: nobara-pc, emcc 7.0.5, node v25.4.0)
+
+This round covers the FIX10 re-review HOLD — segment × balance-scan
+composition: the FIX9 product priced a `%b` item at its 4 pattern
+bytes while matchbalance walks the balanced content, invisible to
+the balance term's open/close runs (`^a*a*%b()z` over `a`^450
+`(` `c`^400000 `)` fit the frame budget at 3,669,336 and ran
+**119 ms/frame**; count-3 segment **484 ms**; load-scaled
+`a`^1400 `(` `c`^900000 **823 ms**; gmatch first iteration
+**492 ms** — all measured pre-FIX10 on this machine). The product's
+attempt width is now `max(W, B)`, `B` the exact subject-derived
+balance-scan width (≤ 8 distinct pairs scanned and charged, more
+pairs fall back to `nEff − firstOpenPos`); the literal term stays
+`F × W`, a `B/16` floor applies after the product, and the gmatch
+per-iteration term carries the same factor with a `max(Rb, B)/16`
+balance floor. Capture-`%b` + backreference audited: the compare
+is bounded by `B` beyond the capture's mandatory minimum.
+
+**Build**: `source ~/emsdk/emsdk_env.sh && bash
+mgba-splitscreen/web/build.sh` exit 0; wasm **1,214,117 B** (+973 B
+over the FIX9 1,213,144), js 73,316 B (unchanged).
+
+**Node quota proof** (`quota-proof-node.mjs`, scenarios a–ab, 2 runs,
+both exit 0; run 1 / run 2):
+
+| Scenario | Measured |
+| --- | --- |
+| ab1 | frame `^a*a*%b()z`/`a`^450`(c^400000)` rotate: **20/20 quota, 1.83 / 1.93 ms/frame** (was 119 ms at a fitting charge) |
+| ab2 | load HOLD shape: **`rc -4` each, 4.43–4.64 ms**; load-scaled `a`^1400`(c^900000` unclosed: **`rc -4` each, 9.47–9.77 ms** (was 823 ms), good load after `rc 0` |
+| ab3 | count-3 frame: **20/20 quota, 1.88 / 1.83 ms/frame** (was 484 ms); load **`rc -4` each, 4.47–6.03 ms** |
+| ab4 | scaled FITTING frame `^a*a*%b()z`/`a`^450`(c^10)` (charge 4,892,448 of 5M): **20/20 exact, 0 quota errors, 1.34 / 1.39 ms/frame**; load `a`^1400 (47,140,848 of 50M): **`rc 0` exact, 9.33–9.96 ms** |
+| ab5 | gmatch frame first-iteration: **20/20 quota, 1.80 / 1.89 ms/frame** (was 492 ms); load find/match/gsub/gmatch-first **`rc -4` each, 4.42–4.84 ms**; scaled FITTING iterator 8 × `a`^10`(c^40)`: **8/8 exact (416 bytes), 0 quota, 0.44 / 0.39 ms** in one frame |
+| ab6 | backref frame `^a*a*(%b())%1z`/`a`^60`(c^450000)(c^450000)` rotate: **20/20 quota, 3.90 / 3.63 ms/frame** (old charge 4,447,632 fit); load **`rc -4` each, 9.52–10.02 ms**; capture-first `(%b())a*a*%1z` load **`rc -4` each, 9.13–9.84 ms** |
+| ab7 | fidelity **12/12 exact, 0 errors** (trailing-subject span, capture-`%b` backrefs, gmatch `%b()`, `%b[]`, nested, no-open, depth-100, open==close, multiple and 9 pairs) |
+| s, v6, w8, x7, z6, aa7 | **94/94**, **9/9**, **11/11**, **21/21**, **12/12**, **8/8** — 0 failed, 0 errors (both runs; no a–aa scenario broke) |
+| y1, z2 | re-measured fitting pins: y1 **20/20 exact, 0 quota, 27.55 / 27.42 ms/frame**; z2 **20/20 exact, 0 quota, 4.35 / 4.33 ms/frame** |
+| rest a–ab | full suite asserted `all scenarios a-ab passed` in both runs, exit 0 both |
+
+**Socket node** (`socket-node.mjs`, unmodified): exit 0,
+`sandbox_ok 1, surface_ok 1`. **Wave-2 counter** (`proof-node.mjs`):
+exit 0, counter **0→601/600**.
+
+**Socket E2E** (arcade, `FORK_WEB_DIR` = this worktree, dist copies
+the 1,214,117 B wasm / 73,316 B js measured above; `npm ci` in
+`tests/socket-e2e` first — playwright was not installed): PASS
+exit 0, 2 runs — pingMs 796.1 / 795.9 (rttAvg 15.92 / 15.92 ms),
+bwMs 144.1 / 140.1 (1.73 / 1.78 MiB/s), counters hostSent 478,
+hostRecv 275912, guestSent 275912, guestRecv 478, hostEof 2,
+errors 0, reconnect 16/15/15/16 exact in both runs.
+
+**Honest scope notes**: (1) no a–aa scenario broke — patterns
+without `%b` charge exactly what FIX9 charged (`B` = 0 there), and
+the `%b` fidelity shapes (s, aa7) stay exact. (2) `B` is exact,
+not `nEff`: ab7's trailing-subject shape and ab5-fit's repeated
+blocks pass where an `nEff`-conservative width would reject them;
+the conservative side is documented, not hidden — a segment whose
+partitions rarely reach the `%b` item still pays partitions × `B`
+(ab6 capture-first), and more than 8 distinct `%b` pairs fall back
+to `nEff − firstOpenPos` (ab7 pins the small-subject passing
+side). (3) The estimator now runs up to 8 extra charged subject
+scans on many-pair `%b` patterns (one per pair, counted in the
+scan pre-check); containment frames above measure 1.8–3.9
+ms/frame including those scans over 400–900 KB subjects, inside
+the 50 ms deadline. (4) Executor: opencode's weekly usage limit
+was already known to be exhausted, so the coordinator implemented
+FIX10 directly (redistributed without an executor round, as
+instructed) and ran every gate; no executor diff was audited
+because none was produced.
+
 ## Third-party attribution (MIT)
 
 
@@ -1942,7 +2104,15 @@ source comment at the adapted functions.
   before it is walked — can be rejected while the real match would
   be fast, the proof's aa4/aa5/aa7 pinning the fitting side)
   even when the one true
-  match would compare cleanly (the proof's x7 pins the small/anchored
+  match would compare cleanly; **since FIX10** a segment pattern
+  whose `%b` span `B` is large is charged partitions × `max(W, B)`
+  even when few partitions actually reach the `%b` item (no
+  suffix-position tracking, as with `W`), and a pattern with more
+  than 8 distinct `%b` pairs prices `B` at the conservative
+  `nEff − firstOpenPos` bound instead of the exact span (the
+  proof's ab5-fit/ab7 pin the exact-`B` passing side: small span
+  with a long trailing subject, repeated gmatch blocks, 9 pairs
+  over a small subject) (the proof's x7 pins the small/anchored
   passing sides; w8's 5000-byte PATTERN needle passes a load at
   `5000×5000` = 25M but the same call is now legitimately
   rejectable in a 5M frame); a pattern find/match/gsub/gmatch over a

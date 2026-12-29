@@ -839,7 +839,40 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * ^a*a*..a^500..%f[%z]b measured 568 ms — same product). No
  * suffix-position tracking: the full W multiplies even when the suffix
  * sits before the segment or behind a frontier that fails first —
- * conservative by design, one dimension, no new cap.
+ * conservative by design, one dimension, no new cap. FIX10: the
+ * attempt width of that product is max(W, balanceScanWidth), where
+ * balanceScanWidth (B) is subject-derived — the longest span a %b
+ * matchbalance scan can walk in THIS subject (see
+ * _luaQBalanceScanWidth). W alone prices a %b item at its 4 pattern
+ * bytes, but the scan walks the balanced CONTENT, which the balance
+ * term cannot see (it only runs over open/close bytes): ^a*a*%b()z
+ * over a^450 '(' c^400000 ')' charged partitions 101,926 x balance
+ * runs 4 x W 9 = 3,669,336 (fits the frame budget) while the 451
+ * splits that reach '(' each rescanned the 400,002-byte span —
+ * 119 ms/frame, the count-3 segment 484 ms, a load-scaled shape
+ * 823 ms, gmatch's first iteration 492 ms (all measured pre-FIX10 on
+ * this machine). B = 400,002 there, so the product charges
+ * 407,704 x 400,002 and the precharge rejects before delegating.
+ * B is the exact maximum scan span, not nEff: a legitimate
+ * ^a*a*%b() over a^10 '(' c^40 ')' plus 100,000 trailing bytes has
+ * B = 42 and passes exactly (nEff - firstOpen would reject it), and
+ * a gmatch over repeated small balanced blocks keeps B at the block
+ * span. The literal term stays F * W (F already counts candidate
+ * starts; F * B would double-count the start dimension the balance
+ * run term prices and reject legitimate unanchored %b), and a B/16
+ * linear floor (one scan, /16 like the other linear terms) applies
+ * after the product/max, never multiplied by it. The gmatch
+ * per-iteration term carries the same max(W, B) product factor, with
+ * its balance floor max(Rb, B)/16 applied after the product. Audit
+ * (capture-%b + backreference): a backreference to a capture
+ * containing %b re-compares up to the capture length, whose
+ * invisible part is bounded by B (W already adds the capture's
+ * mandatory minimum, %b contributing 2), so scan + compare is at
+ * most ~2B per reaching split against a charge of partitions x B
+ * with partitions >= reaching splits — and scan/memcmp bytes run
+ * far faster than the recursive item steps W is calibrated on; the
+ * scaled fitting pin (proof ab4) and the backref containment
+ * (ab6) pin both sides.
  *
  * The term from instances: one cached subject scan per DISTINCT
  * (bitmap, count) shape computes runSum — the sum over every subject
@@ -910,7 +943,9 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * homogeneous subject escaped at 344-372 ms per call); %b items get
  * their own term
  * because an unanchored %b() over '((((…' is O(n^2), multiplying into
- * firstTerm like another segment. Estimator cost stays bounded: at
+ * firstTerm like another segment, and since FIX10 their content span
+ * B widens the segment product to max(W, B) (above). Estimator cost
+ * stays bounded: at
  * most _LUAQ_CAND_MAX distinct dangerous shapes are ever scanned (a
  * 9th distinct shape saturates — conservative, like the candidate
  * overflow) and repeated identical instances hit the shape cache, so
@@ -934,7 +969,10 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * quantifier pattern over a long homogeneous run with a failing
  * suffix; since FIX6 also a long needle-shaped pattern behind a
  * can-empty prefix, a gmatch whose first iteration of a frame pays
- * the full scan estimate, or a pattern call over a >1 MiB subject).
+ * the full scan estimate, or a pattern call over a >1 MiB subject;
+ * since FIX10 also a segment pattern whose %b span B is large even
+ * when few partitions actually reach the %b item, or with more
+ * than 8 distinct %b pairs, whose B falls back to nEff-firstOpen).
  * Plain find (plain=true), anchored patterns and short runs
  * are the cheap paths. Analysis only runs while a limit is armed
  * (limit 0 keeps unlimited mode unlimited); while armed, patterns
@@ -1012,6 +1050,14 @@ static uint64_t _luaQAnalysisCharge(size_t plenEff) {
  * candidate overflow). */
 #define _LUAQ_INST_MAX 1024
 
+/* FIX10: distinct %b (open, close) pairs whose exact balance-scan
+ * width is computed (one charged subject scan per pair). More
+ * distinct pairs than this is a contrived pattern: the width falls
+ * back to the conservative nEff - firstOpenPos bound in one scan
+ * (see _luaQBalanceScanWidth) instead of saturating, so a legitimate
+ * many-pair pattern over a small subject still passes. */
+#define _LUAQ_BAL_PAIRS_MAX 8
+
 /* FIX8: open-capture frame bound for the expanded-width walk. 64
  * frames live on the C stack (the wasm stack is 1 MiB and the
  * analyzer already uses ~32 KiB of it — 64 frames add ~1 KiB). Lua
@@ -1046,7 +1092,10 @@ struct _luaQItem {
 	uint8_t aux;     /* FIX8: _LUAQ_IT_BACKREF — the digit '1'..'9' (its
 	                 * capture number); _LUAQ_IT_CAP_OPEN — 1 for the '()'
 	                 * position capture (which consumes a capture number
-	                 * but is not a valid backref target); 0 otherwise */
+	                 * but is not a valid backref target); FIX10:
+	                 * _LUAQ_IT_BALANCED — the %b open byte; 0 otherwise */
+	uint8_t aux2;    /* FIX10: _LUAQ_IT_BALANCED — the %b close byte;
+	                 * 0 otherwise */
 };
 
 /* FIX6 per-parse cache of %class bitsets. _luaQAddClassBits used to loop
@@ -1248,6 +1297,8 @@ static size_t _luaQParsePattern(const char* p, size_t plen, bool anchor, struct 
 					break; /* malformed: %b without two bytes */
 				}
 				item.kind = _LUAQ_IT_BALANCED;
+				item.aux = (unsigned char) p[i + 2]; /* FIX10: open byte */
+				item.aux2 = (unsigned char) p[i + 3]; /* FIX10: close byte */
 				balanceBits[(unsigned char) p[i + 2] >> 3] |= (uint8_t) (1u << ((unsigned char) p[i + 2] & 7));
 				balanceBits[(unsigned char) p[i + 3] >> 3] |= (uint8_t) (1u << ((unsigned char) p[i + 3] & 7));
 				i += 4;
@@ -1653,6 +1704,122 @@ static uint64_t _luaQCountInSet(const uint8_t* bits, const char* subject, size_t
 	return count;
 }
 
+/* FIX10: one distinct %b (open, close) pair of a parsed pattern. */
+struct _luaQBalPair {
+	uint8_t open;
+	uint8_t close;
+};
+
+/* FIX10: balanceScanWidth B — the longest span (in subject bytes) a
+ * %b matchbalance scan can walk in this subject, over every distinct
+ * pair of the pattern. lstrlib's matchbalance starting at an open
+ * byte walks until the balance returns to zero or the subject ends,
+ * so the content between the delimiters — invisible to the balance
+ * run term, which only sees open/close runs — is exactly this span.
+ * Computed exactly, one subject scan per distinct pair (charged in
+ * the analyzer's scan pre-check):
+ *  - open != close: a stack pass. A close matching the stack top
+ *    gives that open's span (standard parenthesis matching with
+ *    unmatched closes ignored is precisely matchbalance's stopping
+ *    point for every open); opens left unmatched scan to the end of
+ *    the subject, the earliest of them the longest. The stack is one
+ *    heap array of nEff uint32_t positions reused across pairs
+ *    (nEff is capped at 1 MiB while a limit is armed, so at most
+ *    4 MiB; the analyzer already heap-allocates `items`).
+ *  - open == close: matchbalance stops at the NEXT occurrence of
+ *    the byte, so the span is the largest gap between consecutive
+ *    occurrences, or to the end after the last one.
+ *  - more than _LUAQ_BAL_PAIRS_MAX distinct pairs, a subject too
+ *    large for uint32_t positions, or a failed stack allocation:
+ *    the conservative bound nEff - firstOpenPos in one scan (every
+ *    scan starts at or after the first open byte and walks at most
+ *    to the end). Documented conservative worst case, like the
+ *    other caps; it never saturates, so a many-pair pattern over a
+ *    small subject still passes.
+ * No open byte in the subject (or an empty subject) returns 1:
+ * matchbalance fails on its first byte check. The result is at
+ * least 1 and at most nEff (1 when nEff is 0). */
+static uint64_t _luaQBalanceScanWidth(const char* subject, size_t nEff, const struct _luaQBalPair* pairs, size_t npairs, bool pairOverflow, const uint8_t* openBits) {
+	uint64_t best = 0;
+	size_t k;
+	if (pairOverflow || nEff > UINT32_MAX) {
+		size_t i;
+		for (i = 0; i < nEff; ++i) {
+			unsigned char c = (unsigned char) subject[i];
+			if (openBits[c >> 3] & (1u << (c & 7))) {
+				return (uint64_t) (nEff - i);
+			}
+		}
+		return 1;
+	}
+	{
+		uint32_t* stack = NULL;
+		bool needStack = false;
+		for (k = 0; k < npairs; ++k) {
+			if (pairs[k].open != pairs[k].close) {
+				needStack = true;
+				break;
+			}
+		}
+		if (needStack && nEff) {
+			stack = malloc(nEff * sizeof(*stack));
+			if (!stack) {
+				/* conservative fallback, same bound as pair overflow */
+				size_t i;
+				for (i = 0; i < nEff; ++i) {
+					unsigned char c = (unsigned char) subject[i];
+					if (openBits[c >> 3] & (1u << (c & 7))) {
+						return (uint64_t) (nEff - i);
+					}
+				}
+				return 1;
+			}
+		}
+		for (k = 0; k < npairs; ++k) {
+			size_t i;
+			if (pairs[k].open == pairs[k].close) {
+				size_t prev = 0;
+				bool havePrev = false;
+				for (i = 0; i < nEff; ++i) {
+					if ((unsigned char) subject[i] == pairs[k].open) {
+						if (havePrev && (uint64_t) (i - prev + 1) > best) {
+							best = (uint64_t) (i - prev + 1);
+						}
+						prev = i;
+						havePrev = true;
+					}
+				}
+				if (havePrev && (uint64_t) (nEff - prev) > best) {
+					best = (uint64_t) (nEff - prev);
+				}
+			} else {
+				size_t depth = 0;
+				for (i = 0; i < nEff; ++i) {
+					unsigned char c = (unsigned char) subject[i];
+					if (c == pairs[k].open) {
+						stack[depth++] = (uint32_t) i;
+					} else if (c == pairs[k].close && depth) {
+						uint64_t span = (uint64_t) (i - stack[--depth] + 1);
+						if (span > best) {
+							best = span;
+						}
+					}
+				}
+				if (depth) {
+					/* unmatched opens scan to the end; stack[0] is
+					 * the earliest, hence the longest such scan */
+					uint64_t span = (uint64_t) (nEff - stack[0]);
+					if (span > best) {
+						best = span;
+					}
+				}
+			}
+		}
+		free(stack);
+	}
+	return best ? best : 1;
+}
+
 /* One distinct dangerous-segment SHAPE (FIX4): a closing snapshot
  * (intersection bitmap, quantified-item count) plus the cached subject
  * scan results filled in after the segment scan — runSum (sum over
@@ -1747,9 +1914,12 @@ static bool _luaQInstRegister(struct _luaQInstShape* shapes, size_t* nshapes, ui
  *    the first gmatch iteration);
  *  - *iterTerm (optional; gmatch): the per-iteration term without the
  *    starts/backreference factors — binomial(R+count, count) for the
- *    failing-suffix candidates, R/16 otherwise, and Rb/16 for %b;
+ *    failing-suffix candidates, R/16 otherwise, and max(Rb, B)/16
+ *    for %b (FIX10: Rb the longest open/close run, B the longest
+ *    balance-scan span; the floor applies after the product);
  *    since FIX9 the dangerous-partitions shapes (instances, suffix
- *    candidates) carry the xW attempt-width factor, like *term;
+ *    candidates) carry the attempt-width factor, like *term —
+ *    xW, widened since FIX10 to x max(W, B);
  *  - *scanCharge (optional; FIX6): the estimator's own subject-scan
  *    cost — extraScans*nEff/2, the scans beyond the one the base
  *    nEff/16 charge already covers — surfaced separately because it is
@@ -1817,6 +1987,18 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 	bool candOverflow = false;
 	bool suffixCand = false; /* FIX9: no-instance path took the suffix product */
 	bool hasBalance = false;
+	/* FIX10 balance-scan width state: the distinct %b pairs (known
+	 * from the parse, before any subject scan, so the scan pre-check
+	 * can count the width scans), their open-byte set for the
+	 * conservative fallback, the computed width B itself and the
+	 * gmatch per-iteration balance floor max(Rb, B)/16 (applied
+	 * AFTER the partitions product, never multiplied by it). */
+	struct _luaQBalPair balPairs[_LUAQ_BAL_PAIRS_MAX];
+	size_t nBalPairs = 0;
+	bool balPairOverflow = false;
+	uint8_t balanceOpenBits[32];
+	uint64_t balanceWidth = 0;
+	uint64_t balanceIterFloor = 0;
 	bool scanTrip = false;
 	uint64_t scanChargeVal = 0;
 	size_t ncands = 0;
@@ -2172,6 +2354,36 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 			}
 		}
 	}
+	/* FIX10: collect the distinct %b pairs and the open-byte set
+	 * from the parsed items (no subject access — the scan pre-check
+	 * below counts one width scan per distinct pair, or one
+	 * fallback scan past _LUAQ_BAL_PAIRS_MAX pairs). */
+	memset(balanceOpenBits, 0, 32);
+	if (hasBalance) {
+		size_t fi;
+		for (fi = 0; fi < n; ++fi) {
+			const struct _luaQItem* bit = &items[fi];
+			size_t k;
+			if (bit->kind != _LUAQ_IT_BALANCED) {
+				continue;
+			}
+			balanceOpenBits[bit->aux >> 3] |= (uint8_t) (1u << (bit->aux & 7));
+			for (k = 0; k < nBalPairs; ++k) {
+				if (balPairs[k].open == bit->aux && balPairs[k].close == bit->aux2) {
+					break;
+				}
+			}
+			if (k == nBalPairs) {
+				if (nBalPairs < _LUAQ_BAL_PAIRS_MAX) {
+					balPairs[nBalPairs].open = bit->aux;
+					balPairs[nBalPairs].close = bit->aux2;
+					++nBalPairs;
+				} else {
+					balPairOverflow = true;
+				}
+			}
+		}
+	}
 	if (!saturated) {
 		size_t scans = 0;
 		if (ninst > 0) {
@@ -2180,7 +2392,10 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 			scans = ncands; /* one linear/suffix scan per candidate */
 		}
 		if (hasBalance) {
-			++scans;
+			/* the balance run scan, plus FIX10's width scans: one
+			 * per distinct %b pair, or one conservative-fallback
+			 * scan when the pair cap overflowed */
+			scans += 1 + (balPairOverflow ? 1 : nBalPairs);
 		}
 		if (startsFactor && gateIdx < n) {
 			++scans; /* the literal gate count scan */
@@ -2332,7 +2547,14 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 		uint64_t eb = 1 + (startsFactor ? 1 : 0);
 		bool over;
 		size_t rb = 0;
-		uint64_t t = _luaQRunTermSum(balanceBits, subject, nEff, eb, remaining, &rb, &over);
+		uint64_t t;
+		/* FIX10: B, the longest %b scan span in this subject (the
+		 * content the balance run term cannot see). Computed even
+		 * when the run term below overflows — the saturated term
+		 * dominates either way, and the width scans were already
+		 * counted and paid in the scan pre-check. */
+		balanceWidth = _luaQBalanceScanWidth(subject, nEff, balPairs, nBalPairs, balPairOverflow, balanceOpenBits);
+		t = _luaQRunTermSum(balanceBits, subject, nEff, eb, remaining, &rb, &over);
 		if (over) {
 			firstTerm = _LUAQ_TERM_SAT;
 		} else if (firstTerm > 1) {
@@ -2343,11 +2565,16 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 			firstTerm = t;
 		}
 		/* per-iteration: one start's balance scan is linear in the
-		 * run it walks */
-		t = over ? _LUAQ_TERM_SAT : (uint64_t) rb / 16;
-		if (t > itTerm) {
-			itTerm = t;
-		}
+		 * span it walks — FIX10 prices that span as max(Rb, B)/16
+		 * (Rb, the longest open/close run, alone missed the
+		 * content: a gmatch %b() over '(c^400000)' charged 0 per
+		 * iteration). Stored as a floor and applied AFTER the
+		 * partitions product below: merging it into itTerm here
+		 * would multiply a linear scan by the attempt width (a
+		 * b*b*%b() gmatch whose segment run-sum is 0 would charge
+		 * B/16 x B per iteration for one linear scan). */
+		balanceIterFloor = over ? _LUAQ_TERM_SAT
+			: ((uint64_t) rb > balanceWidth ? (uint64_t) rb : balanceWidth) / 16;
 	}
 
 	/* FIX6: the literal-scan term now applies to EVERY pattern, not
@@ -2418,15 +2645,42 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 	 * W 19, x7 anchored ^b*+a^5000 segment 2 x W 5003); small
 	 * patterns pay W x more segment charge (a*a*c x5), documented
 	 * conservative worst case. The gmatch per-iteration term carries
-	 * the same factor. */
+	 * the same factor.
+	 *
+	 * FIX10: the product's attempt width is max(W, B), B the
+	 * subject-derived balance-scan width computed above (0 when the
+	 * pattern has no %b, so every FIX9 charge is unchanged there).
+	 * Every partition that reaches a %b item rescans up to B content
+	 * bytes the balance run term cannot see (^a*a*%b()z over
+	 * a^450 '(' c^400000 ')': old product 407,704 x 9 = 3,669,336
+	 * fit the frame budget, 119 ms/frame measured; B = 400,002
+	 * charges 407,704 x 400,002). The literal term below stays
+	 * F * W — F counts candidate starts and the balance run term
+	 * prices the start dimension, so F * B would double-count and
+	 * reject legitimate unanchored %b; the segment partitions are
+	 * the multiplier that re-walks the same span. A capture-%b
+	 * backreference re-compares at most the capture length, whose
+	 * invisible part is bounded by B (W adds its mandatory minimum),
+	 * so scan + compare stays within ~2B per reaching split against
+	 * partitions x B charged (partitions >= reaching splits; scan
+	 * and memcmp bytes are far cheaper than the item steps W is
+	 * calibrated on — proof ab4/ab6 pin the fitting and contained
+	 * sides). After the product and the literal max, a B/16 linear
+	 * floor prices one bare balance scan (anchored ^%b()z, a pure
+	 * %b gmatch iteration) without multiplying it. */
 	uint64_t width = (uint64_t) plenEff;
 	if (hasBackref && n) {
 		width = _luaQExpandedWidth(items, n, plenEff);
 	}
 	if (!saturated && !scanTrip && !(ninst == 0 && candOverflow)) {
 		if (ninst > 0 || suffixCand) {
-			/* FIX9: partitions x attempt width (see above) */
-			uint64_t wf = width ? width : 1;
+			/* FIX9 partitions x attempt width, FIX10 widened to
+			 * max(W, balanceScanWidth) (see above); the gmatch
+			 * per-iteration term carries the same factor */
+			uint64_t wf = width > balanceWidth ? width : balanceWidth;
+			if (!wf) {
+				wf = 1;
+			}
 			firstTerm = _luaQMulSat(firstTerm, wf);
 			itTerm = _luaQMulSat(itTerm, wf);
 		}
@@ -2454,6 +2708,19 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 			if (t > firstTerm) {
 				firstTerm = t;
 			}
+		}
+		/* FIX10 linear balance floors, applied after the product
+		 * and the literal max so a bare %b scan is priced (B/16,
+		 * like the other linear terms) but never multiplied by
+		 * the attempt width it defines. balanceWidth is 0 when
+		 * the balance block did not run (no %b, saturated,
+		 * scan-tripped, candidate overflow), so both floors are
+		 * inert there. */
+		if (balanceWidth / 16 > firstTerm) {
+			firstTerm = balanceWidth / 16;
+		}
+		if (balanceIterFloor > itTerm) {
+			itTerm = balanceIterFloor;
 		}
 	}
 

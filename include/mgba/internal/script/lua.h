@@ -69,7 +69,21 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    item steps before failing: ^a*a*..a^500..b sized to fit the
  *    partition term burned 1025 ms/frame and 19.9 s at load, the
  *    frontier-closer variant 568 ms; the linear R/16 candidate term
- *    is not multiplied). Subject scans are cached per distinct
+ *    is not multiplied); since FIX10 the attempt width of that
+ *    product is max(W, B), B the subject-derived balance-scan width
+ *    — the longest span a %b matchbalance scan can walk in this
+ *    subject, computed exactly per distinct %b pair (at most 8
+ *    pairs scanned, charged like the other subject scans; more
+ *    pairs fall back to the conservative subject-minus-first-open
+ *    bound). W priced a %b item at its 4 pattern bytes while the
+ *    scan walks the balanced content, invisible to the balance
+ *    term's open/close runs: ^a*a*%b()z over a^450 '(' c^400000 ')'
+ *    fit the frame budget and ran 119 ms/frame (count-3 segment
+ *    484 ms, load-scaled 823 ms, gmatch first iteration 492 ms).
+ *    The literal term stays F * W (F already counts starts) and a
+ *    B/16 linear floor prices one bare balance scan after the
+ *    product; the gmatch per-iteration term carries the same
+ *    max(W, B) factor with a max(Rb, B)/16 balance floor. Subject scans are cached per distinct
  *    (bitmap, count) shape (at most 8; the 9th saturates) and the
  *    instance list is capped (1024; beyond saturates) — a conservative
  *    worst case, so some fast
