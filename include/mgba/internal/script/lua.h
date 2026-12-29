@@ -69,8 +69,9 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    instance list is capped (1024; beyond saturates) — a conservative
  *    worst case, so some fast
  *    legitimate calls are rejected too. FIX5: every analysis path also
- *    charges #pattern*64 for the estimator's own CPU (parse plus the
- *    O(items x 256) segment scan), pre-checked BEFORE the analysis runs
+ *    charges #pattern*128 (FIX6 raised it from 64) for the estimator's
+ *    own CPU (parse plus the O(items x 256) segment scan), pre-checked
+ *    BEFORE the analysis runs
  *    so a budget that cannot pay for the estimator never burns it:
  *    the find/match/gsub pre-charge, gmatch creation (charged there,
  *    not deferred to the first iteration — creating iterators in a
@@ -78,22 +79,51 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    created while no limit was armed; the segment scan's bitmap work
  *    is generation-tracked (an all-ones charset item performs no AND,
  *    an unchanged intersection performs no snapshot copy) with
- *    unchanged semantics. Plain find charges the literal-scan shape
- *    F*#needle/16 (F = subject bytes matching the needle's first
- *    byte; no width cap — FIX5 removed the old min(#needle,64): the
- *    literal matcher compares up to the WHOLE needle at every
- *    candidate start, a conservative worst case that can reject a
- *    long needle which would actually match with a modest F); gmatch
- *    charges base + the analysis charge at creation and every iterator
- *    step through a wrapper closure (iterators created while no limit
- *    is armed are analyzed lazily at their first iteration under an
- *    armed limit);
- *    patterns over 16384 bytes are rejected
+ *    unchanged semantics, 64-bit-word-wise with a superset skip and
+ *    per-parse %class bitset caching since FIX6. FIX6 adds four more
+ *    pieces: (1) the literal-scan term applies to EVERY unanchored
+ *    pattern, not just quantifier-free ones — a can-empty quantifier
+ *    prefix (b*) plus a long literal run escaped the old qmax==0 gate
+ *    while every start recursively compared the literal items (2.85 s
+ *    per frame measured); the charge is F * #pattern / 4 (the pattern
+ *    matcher is ~9x slower per compare than plain lmemfind; plain find
+ *    keeps F*#needle/16) where F counts the subject bytes of the GATE
+ *    item — the first mandatory CHAR item (quant 0 or '+') after
+ *    skipping leading captures, %f frontiers and can-empty quantified
+ *    CHAR items, which match empty and cannot gate candidate starts;
+ *    a leading blocker (%b/backref/'$') or no gate item leaves F = the
+ *    whole subject; anchored patterns keep the #pattern/16 floor;
+ *    (2) the effective subject of a pattern call is capped at 1 MiB
+ *    — over the cap find/match/gsub, gmatch creation and a lazy gmatch
+ *    iteration are rejected with the quota work error BEFORE any
+ *    analysis/scan (plain find is exempt; an init offset that brings
+ *    the subject under the cap passes); (3) every subject scan the
+ *    analysis runs is charged extraScans * #subject / 2 (the scans
+ *    beyond the one the base subject/16 charge covers), PRE-CHECKED
+ *    inside the analyzer so a budget that cannot pay for the scans
+ *    runs none at all, and paid where the analysis ran (find/match/
+ *    gsub in their term, gmatch at creation, the lazy path at its
+ *    first armed iteration); (4) gmatch's full first-iteration charge
+ *    (dangerous term, literal term and — for lazily analyzed
+ *    iterators — the scan charge) applies to the first iteration of
+ *    EVERY external invocation: the iterator state table remembers
+ *    the invocation serial in which it was last paid and a new
+ *    external entry means a fresh budget, so a one-match-per-frame
+ *    gmatch over a candidate-rich subject pays the full scan estimate
+ *    every frame (conservative); later iterations of the same
+ *    invocation pay the per-start term (iterators created while no
+ *    limit is armed are analyzed lazily at their first iteration
+ *    under an armed limit);
+ *    patterns over 16384 bytes and subjects over 1 MiB are rejected
  *    while a limit is armed), string.format (format + string arguments +
- *    widest parsed width/precision, /16), string.byte (range/4),
+ *    widest parsed width/precision, /16 — string args at /2 when the
+ *    format has a valid %q conversion, FIX6: the per-byte escape walk),
+ *    string.byte (range/4),
  *    string.pack/unpack/packsize (format + string arguments /16),
- *    table.sort (n*ceil(log2(n+1)) comparisons plus a sampled string
- *    length prefix term), table.move/insert/remove/unpack/concat
+ *    table.sort (n*ceil(log2(n+1)) comparisons plus the memcmp prefix
+ *    term from the max string element length over ALL elements — FIX6;
+ *    userdata-with-__len tables keep no length term),
+ *    table.move/insert/remove/unpack/concat
  *    (element/shift counts), utf8.len/codepoint/offset (subject/16),
  *    tonumber (string length/16) and rawequal (min string length/16).
  *    Charges are capped at ~2x the limit; with limit 0 they only count.

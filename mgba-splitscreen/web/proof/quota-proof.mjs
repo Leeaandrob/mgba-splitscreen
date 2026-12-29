@@ -33,7 +33,31 @@
 // while being charged ~plen/16) cannot burn a budget it cannot pay for;
 // and the estimator's bitmap scan is generation-tracked — all-ones
 // charset items skip the 32-byte AND, unchanged intersections skip the
-// peak-snapshot memcpy — same terms for every pattern). Synthetic scripts
+// peak-snapshot memcpy — same terms for every pattern), plus the FIX6
+// re-review coverage (x: the literal scan is charged independently of
+// the quantifier shape — a long literal run behind a can-empty
+// quantifier prefix ("b*"..a^5000.."b" over a^100000) recursively
+// compared ~5000 items at every start and ran 2.85 s/frame, 11.4 s at
+// load, while the old qmax==0 literal gate never fired; the pattern
+// literal divisor is now 4 (the recursive matcher is ~9x slower per
+// compare than lmemfind; plain find keeps /16), counted over the GATE
+// item — the first mandatory CHAR item after skipping leading
+// captures/frontiers/can-empty quantifiers, with a blocker or no gate
+// meaning every start is a candidate; gmatch amortizes the full
+// first-iteration charge per INVOCATION through a serial in the
+// context, so the match-then-failing-tail iterator shape trips up
+// front in every later frame; the pattern subject is hard-capped at
+// 1 MiB (plain find exempt), the estimator's subject scans are
+// charged extraScans*nEff/2 and PRE-CHECKED inside the analyzer — a
+// budget that cannot pay for them runs none at all, and gmatch
+// creation pays them per creation; the analysis charge is plen*128
+// with a 64-bit-word AND + superset skip and a per-parse %class
+// bitset cache (the 16384-byte charset cap patterns measured the
+// estimator at 67/60 ms per call at plen*64); table.sort charges the
+// max string length over ALL elements (the 3-element sample was
+// evadable with short strings at exactly the sampled indices); and
+// string.format charges string arguments at /2 when the format has a
+// valid %q conversion). Synthetic scripts
 // only, no ROM.
 //
 // Any failed assertion throws; the runner reports the error and exits nonzero.
@@ -743,6 +767,14 @@ export async function runQuotaProof(Module, syntheticSource) {
       // run without any hook, so re-enabling the quota left it uncontained.
       // Now the hook is always installed (limit 0 only disables tripping),
       // so after reactivation the resume is cut and the host keeps stepping.
+      // FIX6 note: the ordering below is the deliberate lazy-creation
+      // mechanics — the restart loads ONLY the host_frames placeholder (at
+      // the defaults restart re-applies), setQuota(0) runs BEFORE the
+      // coroutine-creating script loads (so `co` is truly born under
+      // quota 0), and the quota is re-enabled afterwards. The w4 lazy
+      // gmatch variant (pre-FIX6 it loaded its whole script at the
+      // default quota inside restartWith, never exercising the lazy path)
+      // now uses exactly this shape for its iterator.
       restartWith(['callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)'],
         { instr: 0, mem: FAMILY.MEM });
       expect(load([
@@ -1807,7 +1839,8 @@ export async function runQuotaProof(Module, syntheticSource) {
       //    estimator never burns it) and generation-tracks the bitmap
       //    work: an all-ones charset skips the AND, an unchanged
       //    intersection skips the snapshot memcpy — same instances,
-      //    peaks and terms for every pattern (the a-w rows are the
+      //    peaks and terms for every pattern (the a-w rows — and, since
+      //    FIX6, the x rows — are the
       //    regression net; w7(i) must still match exactly and w8 checks
       //    exact results both sides of every new charge).
 
@@ -1950,13 +1983,24 @@ export async function runQuotaProof(Module, syntheticSource) {
 
         // (ii) lazy: created while the quota is disabled (no analysis, no
         // analysis charge at creation), first armed iteration contained.
-        restartWith([
-          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+        // FIX6 mechanics fix: restartWith used to load this WHOLE script
+        // FIRST at the DEFAULT quota (mgs_script_restart re-applies Family
+        // Mode defaults) and only then setQuota(0) — so the iterator was
+        // actually analyzed AT CREATION (z never set) and the lazy path
+        // was never exercised. Now the restart loads only the host_frames
+        // placeholder, the quota is disabled BEFORE the iterator-creating
+        // script loads, and the default is re-enabled before any frame:
+        // the iterator is truly z-armed (the same ordering scenario o
+        // already uses for its coroutine).
+        restartWith(['callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)'],
+          { instr: 0, mem: FAMILY.MEM });
+        expect(load([
           's = string.rep("a", 600) .. "b"',
           'pat = "a*a*%f[%z]"',
           'it = s:gmatch(pat)           -- created while no limit is armed (z stays set)',
           'callbacks:add("frame", function() return it() end)',
-        ].join('\n'), { instr: 0, mem: FAMILY.MEM });
+        ].join('\n')) === 0,
+          'scenario w4 (lazy): the iterator script should load while the quota is disabled');
         // No frame runs while the quota is disabled (the iterator must not
         // run uncontained); re-enable the default and arm the first call.
         expect(setQuota(FAMILY.INSTR, FAMILY.MEM) === 0,
@@ -2059,13 +2103,17 @@ export async function runQuotaProof(Module, syntheticSource) {
 
       // w7: the pattern-cap / estimator-cost shape. pat = rep(".*",8192)
       // (16384 bytes, at the documented cap), tiny subject "abc".
-      // (i) One find per frame: the charge is base + the 1,048,576-unit
-      // analysis charge + a linear term of 0 — every call must SUCCEED
-      // with the exact result and be FAST (the estimator's bitmap scan
-      // is generation-tracked now; it alone cost ~31 ms/frame before
-      // FIX5, measured 31.2 ms/frame on this machine's FIX4 build).
+      // (i) One find per frame: the charge is base + the 2,097,152-unit
+      // analysis charge (FIX6: plen*128, raised from plen*64) + the FIX6
+      // no-gate literal term (all items can-empty: no gate item, so
+      // F = nEff = 3 and the term is 3*16384/4 = 12,288) + a linear term
+      // of 0 — every call must SUCCEED with the exact result and be FAST
+      // (the estimator's bitmap scan is generation-tracked AND, since
+      // FIX6, 64-bit-word-wise with a superset skip; it alone cost ~31
+      // ms/frame before FIX5, measured 31.2 ms/frame on this machine's
+      // FIX4 build).
       // (ii) Repeated calls in one frame: the analysis charge must
-      // exhaust the 5M budget in ~5 calls, and the later calls must
+      // exhaust the 5M budget in ~2 calls, and the later calls must
       // trip BEFORE analyzing (the pre-check) — the loop below is cut
       // mid-way by the quota error every frame, with bounded time.
       const W7_PAT = '.*'.repeat(8192);
@@ -2089,14 +2137,14 @@ export async function runQuotaProof(Module, syntheticSource) {
         expect(readGlobal('w7_ok') === 1,
           'scenario w7 (single): the cap pattern must still match exactly 1..3', { w7ok: readGlobal('w7_ok') });
         expect(quotaErrors === 0 && errors === 0,
-          'scenario w7 (single): one find per frame must fit the budget (analysis 1,048,576 + base ~1025 + term 0)',
+          'scenario w7 (single): one find per frame must fit the budget (analysis 2,097,152 + base ~1025 + literal 12,288 + term 0)',
           { quotaErrors, errors });
         expect(ms20 < 300,
           'scenario w7 (single): 20 cap-pattern finds must be fast (measured ~6.5 ms/frame after FIX5; the estimator alone was ~31 ms/frame before)',
           { ms20 });
         result.scenarios.w7_cap_single = {
           probe: 'one s:find(rep(".*",8192)) per frame over "abc", DEFAULT quota',
-          analysisChargePerCall: 16384 * 64, ms20, msPerFrame: ms20 / 20,
+          analysisChargePerCall: 16384 * 128, ms20, msPerFrame: ms20 / 20,
           quotaErrors, errors, exactMatchOk: readGlobal('w7_ok'), hostFrames,
         };
       }
@@ -2107,7 +2155,7 @@ export async function runQuotaProof(Module, syntheticSource) {
           's = "abc"',
           'callbacks:add("frame", function()',
           '  w7_loops = 0',
-          '  for i = 1, 8 do             -- capped: the analysis charge exhausts 5M in ~5 calls',
+          '  for i = 1, 8 do             -- capped: the analysis charge exhausts 5M in ~2 calls',
           '    s:find(pat)',
           '    w7_loops = w7_loops + 1',
           '  end',
@@ -2123,7 +2171,7 @@ export async function runQuotaProof(Module, syntheticSource) {
         expect(quotaErrors >= 20, 'scenario w7 (loop): every frame must end in a quota error', { quotaErrors });
         expect(code === ERR.QUOTA_INSTR, 'scenario w7 (loop): error code should be quota-instructions', { code });
         expect(loops >= 1 && loops < 8,
-          'scenario w7 (loop): the loop must be cut mid-way (analysis charge exhausts the budget in ~5 calls)',
+          'scenario w7 (loop): the loop must be cut mid-way (analysis charge exhausts the budget in ~2 calls)',
           { loops });
         expect(ms20 < 2000, 'scenario w7 (loop): bounded — later calls trip before analyzing', { ms20 });
         result.scenarios.w7_cap_loop = {
@@ -2211,7 +2259,565 @@ export async function runQuotaProof(Module, syntheticSource) {
       }
     }
 
-    result.asserts = 'all scenarios a-w passed';
+    // ---- x. FIX6: literal+quantifier, subject cap, scan charge, estimator cost ----
+    {
+      // The FIX6 re-review findings, all at the DEFAULT quota unless noted,
+      // host frames advancing, tight ms asserts (the pre-FIX6 numbers are
+      // the coordinator's re-review measurements on the FIX5 build):
+      //
+      // 1. A long literal run behind a can-empty quantifier prefix escaped
+      //    the literal scan (it fired only when the pattern had NO
+      //    quantified items): big = rep("a",100000), pat =
+      //    "b*"..rep("a",5000).."b" — the b* segment closes with runSum 0
+      //    over the all-'a' subject (a 3-unit term) while every start
+      //    recursively compares ~5000 literal items: 2.85 s per frame,
+      //    11.4 s at load. The literal term now applies to every
+      //    unanchored pattern at F*plen/4 over the GATE item (here
+      //    100000*5003/4 = 125M: containing the 5M frame budget AND the
+      //    50M load budget — /16 = 31M would pass the load budget and
+      //    burn); plain find keeps F*plen/16; gmatch pays the full
+      //    first-iteration charge once per invocation (a serial in the
+      //    engine context), so the match-then-failing-tail iterator trips
+      //    up front in every later frame.
+      // 2. Estimator subject scans: 8 distinct dangerous shapes over an
+      //    unanchored z^8M subject = 246 ms of estimator scans per call.
+      //    Subjects are now hard-capped at 1 MiB (rejected BEFORE any
+      //    analysis/scan; plain find exempt), and every scan the analysis
+      //    runs is charged extraScans*nEff/2, PRE-CHECKED inside the
+      //    analyzer (a budget that cannot pay runs none at all).
+      // 3. Estimator calibration: the charset cap patterns rep("[^a]*",
+      //    3276).."[^a]" / rep("%a*",8192) (both 16384 B) looped at
+      //    67 / 60 ms per frame — the 32-byte AND per byte per item (and
+      //    the 256-iteration ctype class build per %class item) outran
+      //    the plen*64 charge. The AND is 64-bit-word-wise with a
+      //    superset skip, %class bitsets are cached per parse, and the
+      //    charge is plen*128. Minor: table.sort's 3-element length
+      //    sample was evadable (short strings at exactly 1, n/2, n — the
+      //    walk now takes the max over ALL elements) and string.format
+      //    %q walked escape-heavy megabytes at /16 (string args are /2
+      //    when the format has a valid %q conversion).
+
+      // x1: literal+quantifier frame. big = a^100000, pat = "b*"..a^5000.."b"
+      // built at load; the frame callback rotates find/match/gsub and the
+      // gmatch first iteration. Every call is rejected up front
+      // (literalTerm = 100000*5003/4 = 125,075,000 > 5M; the fcap
+      // early-stop saturates it long before the count scan finishes).
+      {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'big = string.rep("a", 100000)',
+          'pat = "b*" .. string.rep("a", 5000) .. "b"',
+          'callbacks:add("frame", function()',
+          '  local v = (frame_n or 0) + 1',
+          '  frame_n = v',
+          '  local m = v % 4',
+          '  if m == 1 then return big:find(pat)',
+          '  elseif m == 2 then return string.match(big, pat)',
+          '  elseif m == 3 then return string.gsub(big, pat, "x")',
+          '  else local it = big:gmatch(pat) return it() end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const hostFrames = readGlobal('host_frames');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const code = stat(STAT.LAST_ERROR_CODE);
+        const msg = copyLastError();
+        expect(hostFrames >= 20, 'scenario x1: frames must keep advancing', { hostFrames });
+        expect(quotaErrors >= 20, 'scenario x1: every frame must end in a quota error', { quotaErrors });
+        expect(code === ERR.QUOTA_INSTR, 'scenario x1: error code should be quota-instructions', { code });
+        expect(msg.text.includes('MGS_QUOTA') && msg.text.includes('instruction'),
+          'scenario x1: message should carry the MGS_QUOTA instruction marker', msg);
+        expect(ms20 < 2000, 'scenario x1: contained (was 2.85 s per frame)', { ms20 });
+        result.scenarios.x1_literal_quantifier_frame = {
+          probe: 'rotate find/match/gsub/gmatch-first of b*..a^5000..b over a^100000, DEFAULT quota',
+          literalCharge: '100000 * 5003 / 4 = 125,075,000 > 5M',
+          quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
+        };
+      }
+
+      // x2: the load-time variant — the top-level find of the x1 shape in
+      // the chunk. The charge (125M) exceeds the 50M load budget, so the
+      // load fails contained, fast, and the host stays alive (was 11.4 s).
+      {
+        const t0 = performance.now();
+        const rc = restart([
+          'local big = string.rep("a", 100000)',
+          'local pat = "b*" .. string.rep("a", 5000) .. "b"',
+          'return big:find(pat)',
+        ].join('\n'));
+        const loadMs = performance.now() - t0;
+        expect(rc === -4, 'scenario x2: the literal+quantifier load must fail contained', { rc, loadMs });
+        expect(loadMs < 2000,
+          'scenario x2: the contained load must be fast (the estimator rejects before the matcher runs)',
+          { loadMs });
+        const code = stat(STAT.LAST_ERROR_CODE);
+        expect(code === ERR.QUOTA_INSTR,
+          'scenario x2: the load failure must classify as quota-instructions', { code });
+        const msg = copyLastError();
+        expect(msg.text.includes('MGS_QUOTA') && msg.text.includes('instruction'),
+          'scenario x2: the message must carry the MGS_QUOTA instruction marker', msg);
+        expect(load('x2_ok = 5') === 0,
+          'scenario x2: a good load must succeed right after (host alive)');
+        expect(readGlobal('x2_ok') === 5,
+          'scenario x2: the good load must have actually run', { x2ok: readGlobal('x2_ok') });
+        result.scenarios.x2_literal_quantifier_load = {
+          probe: 'top-level find of b*..a^5000..b over a^100000 (load budget 50M/500 ms)',
+          loadRc: rc, loadMs, lastErrorCode: code, goodLoadAfter: readGlobal('x2_ok'),
+        };
+      }
+
+      // x3: the gmatch match-then-failing-tail shape. The iterator is
+      // created and its FIRST iteration taken at load: the match is exact
+      // (1..5001) and the c1 charge fits the 50M load budget. The frame
+      // callback calls it() again — a NEW invocation (a fresh serial), so
+      // the FIX6 per-invocation amortization re-charges c1 and trips up
+      // front, before the failing tail scan (~0.9 s uncontained) can burn.
+      // Fixture note (adjusted, and said so): the mandated a^100000 tail
+      // would make c1 = (5000+100000)*5003/4 = 131M > the 50M LOAD budget,
+      // so the load itself would fail before the first iteration ever ran;
+      // the tail is sized to 30000 so c1 = 35000*5003/4 = 43.8M fits the
+      // load budget while still tripling the 5M frame budget — the
+      // scenario's intent (match at load, tail contained per frame) is
+      // preserved exactly.
+      {
+        const x3Script = (skipLoadIteration) => [
+          's3 = string.rep("a", 5000) .. "b" .. string.rep("a", 30000)',
+          'p3 = "b*" .. string.rep("a", 5000) .. "b"',
+          'it3 = s3:gmatch(p3)',
+          ...(skipLoadIteration ? [] : [
+            'local m = it3()             -- exact first match at load; c1 fits the load budget',
+            'x3_len = m and #m or -1',
+          ]),
+          'callbacks:add("frame", function() return it3() end)',
+        ];
+        const rc = restart([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          ...x3Script(),
+        ].join('\n'));
+        expect(rc === 0, 'scenario x3: the gmatch-tail script should load', { rc });
+        expect(readGlobal('x3_len') === 5001,
+          'scenario x3: the first match at load must be exact (1..5001)',
+          { x3len: readGlobal('x3_len') });
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const hostFrames = readGlobal('host_frames');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const code = stat(STAT.LAST_ERROR_CODE);
+        expect(hostFrames >= 20, 'scenario x3: frames must keep advancing', { hostFrames });
+        expect(quotaErrors >= 20,
+          'scenario x3: the failing tail scan must trip on c1 every frame', { quotaErrors });
+        expect(code === ERR.QUOTA_INSTR, 'scenario x3: error code should be quota-instructions', { code });
+        expect(ms20 < 2000, 'scenario x3: contained, fast', { ms20 });
+        result.scenarios.x3_gmatch_tail = {
+          probe: 'gmatch of b*..a^5000..b over a^5000 b a^30000: first iteration at load, it() per frame',
+          fixtureNote: 'tail sized to 30000 (a^100000 would make c1 = 131M > the 50M load budget and fail the load itself)',
+          c1Charge: '4 + 35000*5003/4 = 43,776,254 (fits 50M load, trips 5M frame)',
+          firstMatchLen: readGlobal('x3_len'),
+          quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
+        };
+
+        // The lazy-true variant (the FIXED mechanics: quota 0 set before
+        // creation, like w4(ii) now): the iterator is created unarmed and
+        // its first ARMED iteration is contained 20/20 — the lazy analysis
+        // path's F-count saturates through fcap and c1 trips.
+        restartWith(['callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)'],
+          { instr: 0, mem: FAMILY.MEM });
+        expect(load([
+          ...x3Script(true),
+        ].join('\n')) === 0,
+          'scenario x3 (lazy): the iterator script should load while the quota is disabled');
+        expect(setQuota(FAMILY.INSTR, FAMILY.MEM) === 0,
+          'scenario x3 (lazy): re-enabling the default quota should succeed');
+        const quotaBefore2 = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms20b = runFrames(20);
+        const hostFrames2 = readGlobal('host_frames');
+        const quotaErrors2 = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore2;
+        const code2 = stat(STAT.LAST_ERROR_CODE);
+        expect(hostFrames2 >= 20, 'scenario x3 (lazy): frames must keep advancing', { hostFrames2 });
+        expect(quotaErrors2 >= 20,
+          'scenario x3 (lazy): the first armed iteration must be contained every frame', { quotaErrors2 });
+        expect(code2 === ERR.QUOTA_INSTR, 'scenario x3 (lazy): error code should be quota-instructions', { code2 });
+        expect(ms20b < 2000, 'scenario x3 (lazy): contained, fast', { ms20b });
+        result.scenarios.x3_gmatch_tail_lazy = {
+          probe: 'quota-0-created gmatch of the x3 shape, first armed iteration per frame',
+          quotaErrors: quotaErrors2, hostFrames: hostFrames2, ms20: ms20b,
+          msPerFrame: ms20b / 20, lastErrorCode: code2,
+        };
+      }
+
+      // x4: pattern subject cap + estimator scan charge. 8 distinct
+      // dangerous shapes: (a*a*c)(b*b*d)(e*e*f)(g*g*h)(i*i*j)(k*k*l)(m*m*n)
+      // (o*o*p) — one analysis runs 8 shape scans + the literal gate count
+      // = 9 subject scans. Over z^8000000 the subject cap rejects every
+      // call BEFORE any analysis (instant; 8 shapes over an unanchored 8M
+      // subject was 246 ms of estimator scans per call); over z^1048576
+      // (exactly the cap, allowed) the scan charge (8 extra scans * 1MiB/2
+      // = 4,194,304) cuts a find loop to ~1 call per frame, and a gmatch
+      // creation loop pays it at every creation that runs the scans.
+      {
+        const pat8 = '(a*a*c)(b*b*d)(e*e*f)(g*g*h)(i*i*j)(k*k*l)(m*m*n)(o*o*p)';
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'big = string.rep("z", 8000000)',
+          `pat = ${JSON.stringify(pat8)}`,
+          'callbacks:add("frame", function()',
+          '  local v = (frame_n or 0) + 1',
+          '  frame_n = v',
+          '  local m = v % 4',
+          '  if m == 1 then return big:find(pat)',
+          '  elseif m == 2 then return string.match(big, pat)',
+          '  elseif m == 3 then return string.gsub(big, pat, "x")',
+          '  else return big:gmatch(pat) end   -- creation itself is over the cap',
+          'end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const hostFrames = readGlobal('host_frames');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const code = stat(STAT.LAST_ERROR_CODE);
+        expect(hostFrames >= 20, 'scenario x4 (over-cap): frames must keep advancing', { hostFrames });
+        expect(quotaErrors >= 20,
+          'scenario x4 (over-cap): every call must be rejected by the subject cap', { quotaErrors });
+        expect(code === ERR.QUOTA_INSTR, 'scenario x4 (over-cap): error code should be quota-instructions', { code });
+        expect(ms20 < 2000, 'scenario x4 (over-cap): rejected before any analysis, instant', { ms20 });
+        result.scenarios.x4_shapes_subject_cap = {
+          probe: 'rotate find/match/gsub/gmatch-creation of the 8-shape pattern over z^8000000',
+          quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
+        };
+
+        // Under the cap (z^1048576): a find loop per frame is cut by the
+        // scan charge — one scan-paying find (~4.27M) fits, the second
+        // trips inside the analyzer's scan pre-check BEFORE any scan runs.
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'big = string.rep("z", 1048576)',
+          `pat = ${JSON.stringify(pat8)}`,
+          'callbacks:add("frame", function()',
+          '  x4_loops = 0',
+          '  for i = 1, 8 do             -- the scan charge cuts the loop',
+          '    big:find(pat)',
+          '    x4_loops = x4_loops + 1',
+          '  end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore2 = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms20b = runFrames(20);
+        const hostFrames2 = readGlobal('host_frames');
+        const quotaErrors2 = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore2;
+        const code2 = stat(STAT.LAST_ERROR_CODE);
+        const loops = readGlobal('x4_loops');
+        expect(hostFrames2 >= 20, 'scenario x4 (find loop): frames must keep advancing', { hostFrames2 });
+        expect(quotaErrors2 >= 20, 'scenario x4 (find loop): every frame must end in a quota error', { quotaErrors2 });
+        expect(code2 === ERR.QUOTA_INSTR, 'scenario x4 (find loop): error code should be quota-instructions', { code2 });
+        expect(loops >= 1 && loops < 8,
+          'scenario x4 (find loop): the loop must be cut mid-way (one scan-paying find fits, the second trips)',
+          { loops });
+        expect(ms20b < 2000, 'scenario x4 (find loop): bounded ms', { ms20b });
+        result.scenarios.x4_shapes_find_loop = {
+          probe: 'loop find of the 8-shape pattern over z^1048576 until the quota error',
+          loopsPerFrame: loops, quotaErrors: quotaErrors2, hostFrames: hostFrames2,
+          ms20: ms20b, msPerFrame: ms20b / 20, lastErrorCode: code2,
+        };
+
+        // And a gmatch creation loop over the same subject: the FIRST
+        // creation pays base+analysis+scanCharge; later creations in the
+        // frame find the scan pre-check saturated (their c1 saturates, no
+        // scans run) and pay only base+analysis until the pre-check trips
+        // — the loop is bounded and a quota error ends every frame.
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'big = string.rep("z", 1048576)',
+          `pat = ${JSON.stringify(pat8)}`,
+          'callbacks:add("frame", function()',
+          '  x4_creations = 0',
+          '  for i = 1, 16 do            -- creation pays the scan charge (first) / analysis (rest)',
+          '    big:gmatch(pat)',
+          '    x4_creations = x4_creations + 1',
+          '  end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore3 = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms20c = runFrames(20);
+        const hostFrames3 = readGlobal('host_frames');
+        const quotaErrors3 = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore3;
+        const code3 = stat(STAT.LAST_ERROR_CODE);
+        const creations = readGlobal('x4_creations');
+        expect(hostFrames3 >= 20, 'scenario x4 (creation loop): frames must keep advancing', { hostFrames3 });
+        expect(quotaErrors3 >= 20, 'scenario x4 (creation loop): every frame must end in a quota error', { quotaErrors3 });
+        expect(code3 === ERR.QUOTA_INSTR, 'scenario x4 (creation loop): error code should be quota-instructions', { code3 });
+        expect(creations >= 1 && creations < 16,
+          'scenario x4 (creation loop): the loop must be cut mid-way', { creations });
+        expect(ms20c < 2000, 'scenario x4 (creation loop): bounded ms', { ms20c });
+        result.scenarios.x4_shapes_creation_loop = {
+          probe: 'loop gmatch creation of the 8-shape pattern over z^1048576 until the quota error',
+          creationsPerFrame: creations, quotaErrors: quotaErrors3, hostFrames: hostFrames3,
+          ms20: ms20c, msPerFrame: ms20c / 20, lastErrorCode: code3,
+        };
+      }
+
+      // x5: charset cap patterns — the estimator-cost fix. patA =
+      // rep("[^a]*",3276).."[^a]" (16384 B, exactly at the cap), patB =
+      // rep("%a*",5461) (16383 B — the closest all-can-empty class
+      // pattern under the cap: "%a*" is 3 bytes per item, so the
+      // re-review's stated rep("%a*",8192) would be 24576 B, over the
+      // 16384-byte pattern cap and correctly rejected by it; the fixture
+      // is adjusted to sit at the cap like patA). Phase 1: ONE find per
+      // frame, rotating patA over "aaa" (zero runs of the complement set
+      // — the mandatory [^a] cannot match 'a', exact nil) and patB over
+      // "123" (no gate item — every item can match empty — exact EMPTY
+      // match 1..0): 0 errors, exact results, fast (the 64-bit-word AND
+      // with the superset skip and the per-parse class cache must keep
+      // the estimator in the ~ms range; the FIX5 build measured 67 ms
+      // per call on the patA shape, ~60 ms on the class shape).
+      {
+        const patA = '[^a]*'.repeat(3276) + '[^a]';
+        const patB = '%a*'.repeat(5461);
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          `pa = ${JSON.stringify(patA)}`,
+          `pb = ${JSON.stringify(patB)}`,
+          'sa = "aaa"',
+          'sb = "123"',
+          'callbacks:add("frame", function()',
+          '  local v = (frame_n or 0) + 1',
+          '  frame_n = v',
+          '  if v % 2 == 1 then',
+          '    x5_res = (sa:find(pa) == nil) and 1 or 0      -- exact nil',
+          '  else',
+          '    local f1, f2 = sb:find(pb)',
+          '    x5_res = (f1 == 1 and f2 == 0) and 1 or 0    -- exact empty match 1..0',
+          '  end',
+          'end)',
+        ].join('\n'));
+        const errBefore = stat(STAT.ERROR_COUNT);
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const hostFrames = readGlobal('host_frames');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const errors = stat(STAT.ERROR_COUNT) - errBefore;
+        expect(hostFrames >= 20, 'scenario x5 (single): frames must keep advancing', { hostFrames });
+        expect(readGlobal('x5_res') === 1,
+          'scenario x5 (single): the charset cap patterns must match exactly (nil / empty 1..0)',
+          { x5res: readGlobal('x5_res') });
+        expect(quotaErrors === 0 && errors === 0,
+          'scenario x5 (single): one find per frame must fit the budget (analysis 2,097,152 + base ~1025)',
+          { quotaErrors, errors });
+        expect(ms20 < 300,
+          'scenario x5 (single): 20 charset-cap finds must be fast (the estimator was 67 / 60 ms per call pre-FIX6)',
+          { ms20 });
+        result.scenarios.x5_charset_cap_single = {
+          probe: 'rotate rep("[^a]*",3276).."[^a]" over "aaa" (nil) and rep("%a*",5461) over "123" (1..0), one find per frame',
+          fixtureNote: 'patB is 5461x "%a*" = 16383 B ("%a*" is 3 bytes/item — 8192 items would be 24576 B, over the pattern cap)',
+          analysisChargePerCall: 16384 * 128, ms20, msPerFrame: ms20 / 20,
+          quotaErrors, errors, exactOk: readGlobal('x5_res'), hostFrames,
+        };
+
+        // Phase 2: a loop of up to 8 finds rotating the two patterns per
+        // frame — the ~2.1M charge per call (analysis 2,097,152 + the
+        // FIX6 terms) cuts it at ~2 calls every frame.
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          `pa = ${JSON.stringify(patA)}`,
+          `pb = ${JSON.stringify(patB)}`,
+          'sa = "aaa"',
+          'sb = "123"',
+          'callbacks:add("frame", function()',
+          '  x5_loops = 0',
+          '  for i = 1, 8 do',
+          '    if i % 2 == 1 then sa:find(pa) else sb:find(pb) end',
+          '    x5_loops = x5_loops + 1',
+          '  end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore2 = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms20b = runFrames(20);
+        const hostFrames2 = readGlobal('host_frames');
+        const quotaErrors2 = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore2;
+        const code2 = stat(STAT.LAST_ERROR_CODE);
+        const loops = readGlobal('x5_loops');
+        expect(hostFrames2 >= 20, 'scenario x5 (loop): frames must keep advancing', { hostFrames2 });
+        expect(quotaErrors2 >= 20, 'scenario x5 (loop): every frame must end in a quota error', { quotaErrors2 });
+        expect(code2 === ERR.QUOTA_INSTR, 'scenario x5 (loop): error code should be quota-instructions', { code2 });
+        expect(loops >= 1 && loops < 8,
+          'scenario x5 (loop): the loop must be cut mid-way (~2 calls fit the 5M budget)',
+          { loops });
+        expect(ms20b < 2000, 'scenario x5 (loop): bounded — later calls trip before analyzing', { ms20b });
+        result.scenarios.x5_charset_cap_loop = {
+          probe: 'up to 8 charset-cap finds per frame until the quota error',
+          loopsPerFrame: loops, quotaErrors: quotaErrors2, hostFrames: hostFrames2,
+          ms20: ms20b, msPerFrame: ms20b / 20, lastErrorCode: code2,
+        };
+      }
+
+      // x6: sort sample evasion + format %q. (a) A 5000-element table with
+      // SHORT strings at exactly the old sample indices (1, 2, n/2, n) and
+      // 256-byte common-prefix strings everywhere else: the old 3-element
+      // sample charged cmps-only while every comparison memcmp'd through
+      // 255 common bytes; the all-elements maxLen walk (early stop at the
+      // 256 clamp) must cut a sort loop every frame. (b) A
+      // format("%q", rep("\1a",500000)) loop per frame: string args are
+      // charged /2 when the format has a valid %q conversion, so the
+      // per-byte escape walk is contained.
+      {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'local pref = string.rep("c", 255)',
+          'big = {}',
+          'for i = 1, 5000 do',
+          '  if i == 1 or i == 2 or i == 2500 or i == 5000 then big[i] = tostring(i)',
+          '  else big[i] = pref .. string.char(33 + (i % 90)) end',
+          'end',
+          'callbacks:add("frame", function()',
+          '  while true do table.sort(big) end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const hostFrames = readGlobal('host_frames');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const code = stat(STAT.LAST_ERROR_CODE);
+        expect(hostFrames >= 20, 'scenario x6 (sort): frames must keep advancing', { hostFrames });
+        expect(quotaErrors >= 20, 'scenario x6 (sort): every frame must end in a quota error', { quotaErrors });
+        expect(code === ERR.QUOTA_INSTR, 'scenario x6 (sort): error code should be quota-instructions', { code });
+        expect(ms20 < 2000, 'scenario x6 (sort): contained (the old sample let the loop run at cmps-only charge)', { ms20 });
+        result.scenarios.x6_sort_evasion = {
+          probe: 'while true do table.sort(5000 els: short at 1/2/n/2/n, 256B common-prefix elsewhere) end',
+          quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
+        };
+
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'qarg = string.rep("\\1a", 500000)',
+          'callbacks:add("frame", function()',
+          '  while true do string.format("%q", qarg) end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore2 = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms20b = runFrames(20);
+        const hostFrames2 = readGlobal('host_frames');
+        const quotaErrors2 = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore2;
+        const code2 = stat(STAT.LAST_ERROR_CODE);
+        expect(hostFrames2 >= 20, 'scenario x6 (format %q): frames must keep advancing', { hostFrames2 });
+        expect(quotaErrors2 >= 20, 'scenario x6 (format %q): every frame must end in a quota error', { quotaErrors2 });
+        expect(ms20b < 2000, 'scenario x6 (format %q): contained by the /2 string-arg charge', { ms20b });
+        result.scenarios.x6_format_q = {
+          probe: 'while true do string.format("%q", rep("\\1a",500000)) end',
+          quotaErrors: quotaErrors2, hostFrames: hostFrames2, ms20: ms20b,
+          msPerFrame: ms20b / 20, lastErrorCode: code2,
+        };
+      }
+
+      // x7: FIX6 fidelity (fresh context, zero errors of any kind, exact
+      // results on every new charge): small b*+needle find/match/gsub/
+      // gmatch; the anchored ^b*+a^5000 needle over its exact match; the
+      // 8-shape pattern exact on a small matching subject; complement-set
+      // and class shapes exact on words; a sort of long common-prefix
+      // strings in exact order; %q exact with control-byte escapes; a
+      // gmatch %a+ walk over ~128 KiB with the exact match count (the
+      // per-invocation c1 amortization keeps it cheap — one c1 plus
+      // 32768 per-start iterations); and a pattern find over a subject
+      // just under the 1 MiB cap (800002 bytes, charge ~450k, fits the
+      // load budget with two orders of magnitude to spare).
+      {
+        const rc = restart([
+          'x7_checks = 0',
+          'x7_failed = 0',
+          'local function chk(cond)',
+          '  x7_checks = x7_checks + 1',
+          '  if not cond then x7_failed = x7_failed + 1 end',
+          'end',
+          // small b*+needle: find/match/gsub/gmatch exact
+          'do',
+          '  local s = "xxabcxx"',
+          '  local p = "b*" .. "abc"',
+          '  local f1, f2 = s:find(p)',
+          '  chk(f1 == 3 and f2 == 5)',
+          '  chk(s:match(p) == "abc")',
+          '  local g, n = s:gsub(p, "X")',
+          '  chk(g == "xxXxx" and n == 1)',
+          '  local cnt = 0',
+          '  for m in s:gmatch(p) do cnt = cnt + 1 end',
+          '  chk(cnt == 1)',
+          'end',
+          // anchored ^b* + the a^5000 needle over its exact match
+          'do',
+          '  local s = string.rep("a", 5000) .. "b"',
+          '  local p = "^b*" .. string.rep("a", 5000) .. "b"',
+          '  local f1, f2 = s:find(p)',
+          '  chk(f1 == 1 and f2 == 5001)',
+          '  chk(s:match(p) == s)',
+          'end',
+          // the 8-shape pattern exact on a small matching subject (the
+          // groups are captures: match returns them — assert exactly)
+          'do',
+          '  local s = "cdfhjlnp"',
+          '  local p = "(a*a*c)(b*b*d)(e*e*f)(g*g*h)(i*i*j)(k*k*l)(m*m*n)(o*o*p)"',
+          '  local f1, f2 = s:find(p)',
+          '  chk(f1 == 1 and f2 == 8)',
+          '  local cm = {s:match(p)}',
+          '  chk(#cm == 8 and table.concat(cm) == s)',
+          'end',
+          // complement-set / class shapes exact on words
+          'do',
+          '  chk(string.match("haystack", "[^a]*") == "h")',
+          '  chk(string.match("haystack", "[^a]+") == "h")',
+          '  local e1, e2 = ("  hi"):find("%a*")',
+          '  chk(e1 == 1 and e2 == 0)',
+          '  chk(string.match("hey", "%a+") == "hey")',
+          // set elements accumulate through the per-parse class cache:
+          // [a%d] / [%d%a] / [^%d] must keep every element (coordinator
+          // audit: the first cache version overwrote prior elements)
+          '  chk(string.match("a1b2", "[a%d]+") == "a1")',
+          '  chk(string.match("1a2b", "[%d%a]+") == "1a2b")',
+          '  chk(string.match("12ab", "[^%d]+") == "ab")',
+          'end',
+          // sort of long common-prefix strings: exact order
+          'do',
+          '  local pref = string.rep("p", 100)',
+          '  local t = {}',
+          '  for i = 1, 20 do t[i] = pref .. string.char(65 + (23 * i) % 26) end',
+          '  table.sort(t)',
+          '  local ok = true',
+          '  for i = 2, 20 do ok = ok and t[i - 1] <= t[i] end',
+          '  chk(ok and #t[1] == 101)',
+          'end',
+          // %q exact with control-byte escapes
+          'chk(string.format("%q", "\\1a\\2") == "\\"\\\\1a\\\\2\\"")',
+          // gmatch %a+ over ~128 KiB: the per-invocation c1 amortization
+          'do',
+          '  local t = string.rep("x y ", 16384)',
+          '  local n = 0',
+          '  for w in t:gmatch("%a+") do n = n + 1 end',
+          '  chk(n == 32768)',
+          'end',
+          // pattern find just under the 1 MiB subject cap
+          'do',
+          '  local s = string.rep("x ", 400000) .. "42"',
+          '  chk(#s == 800002)',
+          '  local f1, f2 = s:find("%d+")',
+          '  chk(f1 == 800001 and f2 == 800002)',
+          '  chk(s:match("%d+") == "42")',
+          'end',
+        ].join('\n'));
+        expect(rc === 0, 'scenario x7: the fidelity script should load', { rc });
+        const checks = readGlobal('x7_checks');
+        const failed = readGlobal('x7_failed');
+        expect(failed === 0 && checks === 21,
+          'scenario x7: every FIX6 fidelity check must pass exactly',
+          { checks, failed });
+        const errors = stat(STAT.ERROR_COUNT);
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT);
+        expect(errors === 0 && quotaErrors === 0,
+          'scenario x7: a legitimate FIX6 script must record zero errors',
+          { errors, quotaErrors });
+        result.scenarios.x7_legit_fidelity = {
+          checks, failed, errorCount: errors, quotaErrorCount: quotaErrors,
+        };
+      }
+    }
+
+    result.asserts = 'all scenarios a-x passed';
     return result;
   } finally {
     if (watchdog) clearTimeout(watchdog);

@@ -393,6 +393,7 @@ struct mScriptEngineContextLua {
 	int64_t batchDeadlineUs;   /* wall-clock deadline of the current callback batch (0 = unarmed) */
 	uint32_t timeTripCalls;     /* _luaQuotaTimeTrip calls since the last real clock read (FIX3b throttle; pre-armed at every external entry so the first checkpoint of an invocation reads) */
 	uint64_t timeTripInstrMark;/* instructionCount at the last real clock read (FIX3b throttle anchor; only ever set to the current counter, so the unsigned window diff never wraps) */
+	uint64_t invocationSerial; /* FIX6: bumped at every external _luaInvoke entry (where instructionCount resets); gmatch iterators amortize their full first-iteration charge per invocation with it */
 };
 
 struct mScriptEngineContextLuaRef {
@@ -795,11 +796,15 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * delegating, so a catastrophic shape is rejected up front. The model
  * (documented in full in mgba-splitscreen/web/LUA_BRIDGE.md):
  *
- *   charge = base + term, base = n_eff/16 + plen/16 + 1
+ *   charge = base + term (+ analysis plen*128 + scanCharge, FIX6),
+ *   base = n_eff/16 + plen/16 + 1
  *
  * where n_eff is the effective subject (from the init offset for
  * find/match, mirroring lstrlib's posrelatI; the whole subject for
- * gsub/gmatch). The term comes from a segment analysis of the parsed
+ * gsub/gmatch), the analysis charge pays for the estimator's own CPU
+ * and the scan charge (extraScans * nEff/2, pre-checked inside the
+ * analyzer) for its subject scans. The term comes from a segment
+ * analysis of the parsed
  * items: for every byte c the run of consecutive quantified items that
  * can all consume c is tracked, and every time such a run is CLOSED by
  * a failing suffix — a mandatory item or a '+' that cannot consume c
@@ -821,7 +826,9 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * ~binomial(R+E,E)^k splits (the FIX4 re-review probe:
  * ^(a*a*c)^5a*a*d over (a^12c)^5a^12b ran 544 ms per call at zero
  * charge because the old per-byte peak/dedup collapsed the six
- * identical sequential segments into one ~546-attempt term).
+ * identical sequential segments into one ~546-attempt term). The term
+ * also carries the literal-scan shape of the pattern's gate item (see
+ * below, FIX6) — max'd with the segment term, never added.
  *
  * The term from instances: one cached subject scan per DISTINCT
  * (bitmap, count) shape computes runSum — the sum over every subject
@@ -849,51 +856,99 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * a failing suffix are linear (R/16, tracked as per-byte peaks — also
  * the whole model when a pattern closes no dangerous segment; a
  * LEADING frontier keeps the word pattern %f[%a]%a+ linear: nothing
- * closes its trailing segment); patterns with no quantified items are
- * charged the literal-scan shape instead (F * plen/16, F = subject
- * bytes matching the first item — the same shape as plain find, and
- * like plain find an honest conservative worst case: the literal
- * matcher compares up to the WHOLE needle at every candidate start, so
- * there is no width cap — FIX5 removed the old min(plen,64), which a
- * 10001-byte needle over a homogeneous subject escaped at 344-372 ms
- * per call); %b items get their own term
+ * closes its trailing segment); EVERY pattern with a start factor is
+ * additionally charged the literal-scan shape (FIX6: the old model
+ * gated it on "no quantified items", which a can-empty quantifier
+ * prefix escaped — "b*" .. a^5000 .. "b" over a^100000 closed only
+ * its tiny b* segment (runSum 0 over an all-'a' subject) while every
+ * start recursively compared ~5000 literal items, 2.85 s per frame /
+ * 11.4 s at load): literalTerm = F * plenEff/4 where F = subject
+ * bytes in the charset of the GATE item — the first MANDATORY CHAR
+ * item (quant 0 or '+') after skipping leading captures, %f frontiers
+ * and can-empty quantified CHAR items ('*', '-', '?'), which match
+ * empty and so do not gate candidate starts; a leading blocker (%b,
+ * backreference, '$') or no gate item at all means every start is a
+ * candidate and F = nEff. The divisor 4 (vs the plain-find 16)
+ * reflects the recursive matcher being ~9x slower per compare than
+ * lmemfind (5e8 item steps = 2.85 s; /4 charges 125M for the probe
+ * shape — containing the frame AND load budgets; /16 = 31M would pass
+ * the 50M load budget and burn). Plain find keeps F * #needle/16
+ * (lmemfind; the same honest full-width conservative worst case —
+ * FIX5 removed the old min(plen,64), which a 10001-byte needle over a
+ * homogeneous subject escaped at 344-372 ms per call); %b items get
+ * their own term
  * because an unanchored %b() over '((((…' is O(n^2), multiplying into
  * firstTerm like another segment. Estimator cost stays bounded: at
  * most _LUAQ_CAND_MAX distinct dangerous shapes are ever scanned (a
  * 9th distinct shape saturates — conservative, like the candidate
  * overflow) and repeated identical instances hit the shape cache, so
  * no per-instance rescans; the instance list itself is capped at
- * _LUAQ_INST_MAX and saturates beyond. Segment runs are tracked per
+ * _LUAQ_INST_MAX and saturates beyond; every subject scan the
+ * analysis runs is charged (FIX6: extraScans * nEff/2 for the scans
+ * beyond the one the base nEff/16 charge covers, PRE-CHECKED so a
+ * budget that cannot pay for the scans runs none at all), the
+ * effective subject is capped at _LUAQ_PATTERN_SUBJECT_MAX (FIX6: 1
+ * MiB — over the cap the call is rejected before any analysis), the
+ * bitmap AND is 64-bit-word-wise with a superset skip (FIX6: repeated
+ * complement-set/class items whose intersection equals the item do
+ * no AND work), and %class bitsets are cached per parse (FIX6: at
+ * most 11 class letters computed per parse, memcpy after). Segment
+ * runs are tracked per
  * byte (not just the single best) so a dangerous run on ANY byte is
  * caught.
  *
  * The estimate is a conservative upper bound: some legitimate calls
  * whose actual match would be fast are rejected (an unanchored
  * quantifier pattern over a long homogeneous run with a failing
- * suffix). Plain find (plain=true), anchored patterns and short runs
+ * suffix; since FIX6 also a long needle-shaped pattern behind a
+ * can-empty prefix, a gmatch whose first iteration of a frame pays
+ * the full scan estimate, or a pattern call over a >1 MiB subject).
+ * Plain find (plain=true), anchored patterns and short runs
  * are the cheap paths. Analysis only runs while a limit is armed
  * (limit 0 keeps unlimited mode unlimited); while armed, patterns
  * longer than _LUAQ_PATTERN_MAX bytes are rejected outright instead of
  * analyzed (documented cap: parsing and the segment scan are O(plen)
  * each and a runaway pattern must not buy unbounded wrapper CPU — the
- * entry deadline checkpoint bounds the rest).
+ * entry deadline checkpoint bounds the rest), and subjects over
+ * _LUAQ_PATTERN_SUBJECT_MAX are rejected the same way.
  */
 
 /* Longest pattern analyzed before delegating (see the block comment). */
 #define _LUAQ_PATTERN_MAX 16384u
 
-/* Analysis charge per pattern byte (FIX5). The estimator's own CPU —
- * parse (O(plen)) plus the segment scan (O(items x 256) with a 32-byte
- * bitmap AND per byte) plus the subject scans — is proportional to the
- * pattern length, so every analysis path charges plen*64 units for the
- * estimator itself: a normal 30-byte pattern pays 1920 (noise), a
- * pattern at the 16384-byte cap pays 1,048,576 (~1/5 of the default
- * frame budget — before FIX5 that pattern's ESTIMATOR alone cost ~31 ms
- * per call while the charge was ~plen/16). The charge is checked BEFORE
- * the analysis runs, so a budget that cannot pay for the estimator
+/* FIX6: longest EFFECTIVE SUBJECT a pattern call (find/match/gsub, gmatch
+ * creation, a lazy gmatch iteration) may analyze while a limit is armed.
+ * Over the cap the call is rejected with the quota work error BEFORE any
+ * analysis or subject scan — a documented Family Mode cap exactly like the
+ * 16384-byte pattern cap: the estimator's subject scans (per-shape run
+ * sums, candidate runs, %b runs, the literal gate count) are each O(nEff),
+ * at most ~18 of them run per analysis, and an 8-shape pattern over an
+ * unanchored z^8M subject must not buy 246 ms of estimator scans per call.
+ * Plain find is EXEMPT (lmemfind plus the F*plen/16 charge — the 4 MiB
+ * plain-find fidelity probe keeps passing); an init offset that brings the
+ * effective subject under the cap passes. Limit 0 / host paths never check
+ * the cap (unlimited stays unlimited). */
+#define _LUAQ_PATTERN_SUBJECT_MAX (1024u * 1024u)
+
+/* Analysis charge per pattern byte (FIX5; FIX6 raised 64 to 128 — the
+ * charset-shape re-review: the 16384-byte patterns built of a repeated
+ * complement-set item (rep("[^a]*",3276).."[^a]") and of a repeated
+ * %class item measured the ESTIMATOR at 67 / 60 ms per call while
+ * plen*64 charged 1,048,576 — the 32-byte AND per byte per item (and
+ * the 256-iteration ctype class build per %class item) outrun the charge
+ * even after the FIX5 generation tracking; the AND is 64-bit-word-wise with
+ * a superset skip and the class bitsets are cached per parse now, and the
+ * charge that pays for them is plen*128). The estimator's own CPU — parse
+ * (O(plen)) plus the segment scan (O(items x 256)) plus the subject scans
+ * (charged separately, see the scan charge) — is proportional to the
+ * pattern length, so every analysis path charges plen*128 units for the
+ * estimator itself: a normal 30-byte pattern pays 3840 (noise), a pattern
+ * at the 16384-byte cap pays 2,097,152 (~42% of the default frame budget —
+ * a loop of such finds is cut at ~2 per frame). The charge is checked
+ * BEFORE the analysis runs, so a budget that cannot pay for the estimator
  * never burns its CPU; plain find never analyzes and pays no analysis
  * charge (its subject candidate scan is covered by base nEff/16). */
-#define _LUAQ_ANALYSIS_CHARGE_PER_BYTE 64u
+#define _LUAQ_ANALYSIS_CHARGE_PER_BYTE 128u
 
 /* Saturation marker for estimates: far above any limit this fork can
  * arm, small enough that additions cannot overflow uint64_t. Charges
@@ -946,38 +1001,84 @@ struct _luaQItem {
 	uint8_t bits[32]; /* 256-bit charset (kind CHAR: the bytes it consumes) */
 };
 
-/* Set the charset bits of the %x class letter `cls` (lstrlib
- * match_class semantics: a c d g l p s u w x z plus the uppercase
- * complements). Returns false when `cls` is not a class letter — the
- * escape is then a literal byte, like lstrlib's default `cl == c`. */
-static bool _luaQAddClassBits(uint8_t* bits, int cls) {
-	int lower = tolower(cls);
-	int c;
+/* FIX6 per-parse cache of %class bitsets. _luaQAddClassBits used to loop
+ * 256 ctype tests for EVERY %class item — a cap-length pattern of
+ * repeated %class items parses thousands of them and the class builds
+ * alone (hundreds of thousands of ctype calls) measured ~half of the
+ * 60 ms the estimator cost per call on that shape. The cache computes each
+ * of the 11 lower-case class letters at most once per parse (memcpy after,
+ * the upper-case letter is the 32-byte complement) and lives on the
+ * analyzer's stack, threaded through _luaQParsePattern/_luaQParseSet: no
+ * global state, so locale and thread behavior are unchanged. */
+struct _luaQClassCache {
+	bool have[11];       /* classBits[i] computed in this parse */
+	uint8_t classBits[11][32];
+};
+
+/* Index of a LOWER-CASE class letter in the cache (a c d g l p s u w x z;
+ * the lstrlib class set), or -1 when `lower` is not a class letter. */
+static int _luaQClassIndex(int lower) {
 	switch (lower) {
-	case 'a': case 'c': case 'd': case 'g': case 'l': case 'p':
-	case 's': case 'u': case 'w': case 'x': case 'z':
-		break;
-	default:
+	case 'a': return 0;
+	case 'c': return 1;
+	case 'd': return 2;
+	case 'g': return 3;
+	case 'l': return 4;
+	case 'p': return 5;
+	case 's': return 6;
+	case 'u': return 7;
+	case 'w': return 8;
+	case 'x': return 9;
+	case 'z': return 10;
+	default: return -1;
+	}
+}
+
+/* Set the charset bits of the %x class letter `cls` (lstrlib
+ * match_class semantics) into `bits`, through the per-parse cache (see
+ * struct _luaQClassCache). Returns false when `cls` is not a class letter —
+ * the escape is then a literal byte, like lstrlib's default `cl == c`. */
+static bool _luaQAddClassBits(uint8_t* bits, int cls, struct _luaQClassCache* cache) {
+	int lower = tolower(cls);
+	int idx = _luaQClassIndex(lower);
+	bool upper;
+	if (idx < 0) {
 		return false;
 	}
-	bool upper = isupper(cls) != 0;
-	for (c = 0; c < 256; ++c) {
-		bool m;
-		switch (lower) {
-		case 'a': m = isalpha(c) != 0; break;
-		case 'c': m = iscntrl(c) != 0; break;
-		case 'd': m = isdigit(c) != 0; break;
-		case 'g': m = isgraph(c) != 0; break;
-		case 'l': m = islower(c) != 0; break;
-		case 'p': m = ispunct(c) != 0; break;
-		case 's': m = isspace(c) != 0; break;
-		case 'u': m = isupper(c) != 0; break;
-		case 'w': m = isalnum(c) != 0; break;
-		case 'x': m = isxdigit(c) != 0; break;
-		default: m = (c == 0); break; /* 'z' (deprecated): the NUL byte */
+	upper = isupper(cls) != 0;
+	if (!cache->have[idx]) {
+		int c;
+		memset(cache->classBits[idx], 0, 32);
+		for (c = 0; c < 256; ++c) {
+			bool m;
+			switch (lower) {
+			case 'a': m = isalpha(c) != 0; break;
+			case 'c': m = iscntrl(c) != 0; break;
+			case 'd': m = isdigit(c) != 0; break;
+			case 'g': m = isgraph(c) != 0; break;
+			case 'l': m = islower(c) != 0; break;
+			case 'p': m = ispunct(c) != 0; break;
+			case 's': m = isspace(c) != 0; break;
+			case 'u': m = isupper(c) != 0; break;
+			case 'w': m = isalnum(c) != 0; break;
+			case 'x': m = isxdigit(c) != 0; break;
+			default: m = (c == 0); break; /* 'z' (deprecated): the NUL byte */
+			}
+			if (m) {
+				cache->classBits[idx][c >> 3] |= (uint8_t) (1u << (c & 7));
+			}
 		}
-		if (m != upper) {
-			bits[c >> 3] |= (uint8_t) (1u << (c & 7));
+		cache->have[idx] = true;
+	}
+	{
+		/* OR into `bits`, never assign: _luaQParseSet accumulates set
+		 * elements into the same bitmap ([a%d] must keep both), exactly
+		 * like the pre-cache loop did. The upper-case class is the
+		 * complement of the cached lower-case bitset. */
+		int w;
+		for (w = 0; w < 32; ++w) {
+			bits[w] |= upper ? (uint8_t) ~cache->classBits[idx][w]
+			                 : cache->classBits[idx][w];
 		}
 	}
 	return true;
@@ -992,7 +1093,7 @@ static bool _luaQAddClassBits(uint8_t* bits, int cls) {
  * and %escapes inside. Returns false on a malformed (unterminated)
  * set — callers stop parsing but keep the items gathered so far, so
  * the delegation still produces the original's own error. */
-static bool _luaQParseSet(const char* p, size_t plen, size_t* pos, uint8_t* bits) {
+static bool _luaQParseSet(const char* p, size_t plen, size_t* pos, uint8_t* bits, struct _luaQClassCache* cache) {
 	size_t j = *pos + 1; /* first body byte */
 	size_t scan = j;
 	size_t setEnd;
@@ -1026,7 +1127,7 @@ static bool _luaQParseSet(const char* p, size_t plen, size_t* pos, uint8_t* bits
 	while (j < setEnd) {
 		if (p[j] == '%') {
 			unsigned char e = (unsigned char) p[j + 1];
-			if (!_luaQAddClassBits(bits, e)) {
+			if (!_luaQAddClassBits(bits, e, cache)) {
 				bits[e >> 3] |= (uint8_t) (1u << (e & 7));
 			}
 			j += 2;
@@ -1059,11 +1160,14 @@ static bool _luaQParseSet(const char* p, size_t plen, size_t* pos, uint8_t* bits
  * its own malformed-pattern error. `anchor` consumes a leading '^'
  * (find/match/gsub strip it like lstrlib; gmatch passes false so '^'
  * parses as the literal item it is there). `balanceBits` accumulates
- * every %b open/close byte. Returns the item count. */
-static size_t _luaQParsePattern(const char* p, size_t plen, bool anchor, struct _luaQItem* items, bool* hasBackref, uint8_t* balanceBits) {
+ * every %b open/close byte. `cache` is the per-parse class-bitset cache
+ * (FIX6 — initialized here, used by every %class in the pattern). Returns
+ * the item count. */
+static size_t _luaQParsePattern(const char* p, size_t plen, bool anchor, struct _luaQItem* items, bool* hasBackref, uint8_t* balanceBits, struct _luaQClassCache* cache) {
 	size_t i = 0;
 	size_t n = 0;
 	memset(balanceBits, 0, 32);
+	memset(cache, 0, sizeof(*cache));
 	*hasBackref = false;
 	if (anchor && plen > 0 && p[0] == '^') {
 		i = 1;
@@ -1100,7 +1204,7 @@ static size_t _luaQParsePattern(const char* p, size_t plen, bool anchor, struct 
 					break; /* malformed: %f without a set */
 				}
 				size_t pos = i + 2;
-				if (!_luaQParseSet(p, plen, &pos, item.bits)) {
+				if (!_luaQParseSet(p, plen, &pos, item.bits, cache)) {
 					break;
 				}
 				item.kind = _LUAQ_IT_FRONTIER;
@@ -1112,7 +1216,7 @@ static size_t _luaQParsePattern(const char* p, size_t plen, bool anchor, struct 
 			} else {
 				/* %class or %escaped literal: a single-char matcher */
 				item.kind = _LUAQ_IT_CHAR;
-				if (!_luaQAddClassBits(item.bits, esc)) {
+				if (!_luaQAddClassBits(item.bits, esc, cache)) {
 					item.bits[esc >> 3] |= (uint8_t) (1u << (esc & 7));
 				}
 				i += 2;
@@ -1120,7 +1224,7 @@ static size_t _luaQParsePattern(const char* p, size_t plen, bool anchor, struct 
 			}
 		} else if (c == '[') {
 			size_t pos = i;
-			if (!_luaQParseSet(p, plen, &pos, item.bits)) {
+			if (!_luaQParseSet(p, plen, &pos, item.bits, cache)) {
 				break;
 			}
 			item.kind = _LUAQ_IT_CHAR;
@@ -1363,12 +1467,20 @@ static bool _luaQInstRegister(struct _luaQInstShape* shapes, size_t* nshapes, ui
  *    the first gmatch iteration);
  *  - *iterTerm (optional; gmatch): the per-iteration term without the
  *    starts/backreference factors — binomial(R+count, count) for the
- *    failing-suffix candidates, R/16 otherwise, and Rb/16 for %b.
+ *    failing-suffix candidates, R/16 otherwise, and Rb/16 for %b;
+ *  - *scanCharge (optional; FIX6): the estimator's own subject-scan
+ *    cost — extraScans*nEff/2, the scans beyond the one the base
+ *    nEff/16 charge already covers — surfaced separately because it is
+ *    paid where the ANALYSIS runs (find/match/gsub fold it into their
+ *    precharge, gmatch pays it at creation, the lazy path at its first
+ *    armed iteration), never per iteration. Zero when no scans ran
+ *    (saturated or pre-check-tripped branches).
  * Returns false only when the item array cannot be allocated: the
  * caller delegates uncharged (fail-open — the deadline still bounds
  * the delegated call and any loop driving it is hook-counted). */
-static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char* p, size_t plen, bool anchor, bool startsFactor, uint64_t remaining, uint64_t* term, uint64_t* iterTerm) {
+static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char* p, size_t plen, bool anchor, bool startsFactor, uint64_t remaining, uint64_t* term, uint64_t* iterTerm, uint64_t* scanCharge) {
 	struct _luaQItem* items = NULL;
+	struct _luaQClassCache classCache;
 	size_t n = 0;
 	bool hasBackref = false;
 	uint8_t balanceBits[32];
@@ -1376,7 +1488,6 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 	const char* pEff = p;
 	uint64_t firstTerm = 0;
 	uint64_t itTerm = 0;
-	uint16_t qmax = 0;
 	/* Per-byte segment state: the current run (count), its intersection
 	 * (inter), the run's best snapshot (peak/peakInter/peakLastQuant)
 	 * and the current segment's last quantified item (segLastQuant —
@@ -1413,6 +1524,25 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 	size_t ninst = 0;
 	size_t nevSnap = 0;
 	bool saturated = false;
+	/* FIX6 pre-scan state: everything the scan-charge pre-check must
+	 * know BEFORE any subject scan runs — the no-instance candidate
+	 * list (gathered from the per-byte peaks, never touching the
+	 * subject), whether %b items exist, and the literal gate item
+	 * (below). candOverflow marks > _LUAQ_CAND_MAX distinct peak
+	 * shapes on that path; scanTrip marks a scan charge the budget
+	 * cannot pay (the terms saturate and NO subject scan runs at
+	 * all); scanChargeVal is surfaced through *scanCharge. */
+	bool candOverflow = false;
+	bool hasBalance = false;
+	bool scanTrip = false;
+	uint64_t scanChargeVal = 0;
+	size_t ncands = 0;
+	size_t gateIdx = 0;
+	struct {
+		uint16_t cnt;
+		int lastQuant;
+		uint8_t bits[32];
+	} cands[_LUAQ_CAND_MAX];
 	int c;
 	int i;
 
@@ -1426,14 +1556,20 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 		if (iterTerm) {
 			*iterTerm = _LUAQ_TERM_SAT;
 		}
+		if (scanCharge) {
+			*scanCharge = 0;
+		}
 		return true;
 	}
 	if (plenEff) {
 		items = malloc(plenEff * sizeof(*items));
 		if (!items) {
+			if (scanCharge) {
+				*scanCharge = 0;
+			}
 			return false;
 		}
-		n = _luaQParsePattern(pEff, plenEff, false, items, &hasBackref, balanceBits);
+		n = _luaQParsePattern(pEff, plenEff, false, items, &hasBackref, balanceBits, &classCache);
 	} else {
 		memset(balanceBits, 0, 32);
 	}
@@ -1525,12 +1661,32 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 							/* FIX5: bump the generation only when a
 							 * byte actually changes, so an unchanged
 							 * intersection never forces a peak-snapshot
-							 * memcpy below. */
+							 * memcpy below. FIX6: the AND runs on 64-bit
+							 * words (memcpy loads/stores -- the arrays are
+							 * byte-aligned, so a cast load would be
+							 * non-portable) with a fused superset skip: a
+							 * word whose current value has no bits outside
+							 * the item is already the AND result and is
+							 * left untouched, so repeated complement-set
+							 * or class items whose intersection equals
+							 * the item perform no AND work at all (the
+							 * 32-byte AND per byte per item measured
+							 * 67 / 60 ms per analysis on the 16384-byte
+							 * charset cap patterns of the FIX6 re-review
+							 * (one built of 3276 repeated complement-set
+							 * items, one of thousands of repeated class
+							 * items). Semantics identical to the old byte
+							 * loop: nv != cur exactly when cur & ~item
+							 * != 0. */
 							bool changed = false;
-							for (w = 0; w < 32; ++w) {
-								uint8_t nv = inter[c][w] & it->bits[w];
-								if (nv != inter[c][w]) {
-									inter[c][w] = nv;
+							for (w = 0; w < 4; ++w) {
+								uint64_t cur;
+								uint64_t itemW;
+								memcpy(&cur, inter[c] + (w << 3), 8);
+								memcpy(&itemW, it->bits + (w << 3), 8);
+								if (cur & ~itemW) {
+									uint64_t nv = cur & itemW;
+									memcpy(inter[c] + (w << 3), &nv, 8);
 									changed = true;
 								}
 							}
@@ -1637,81 +1793,22 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 			saturated = true;
 		}
 	}
-	for (c = 0; c < 256; ++c) {
-		if (peak[c] > qmax) {
-			qmax = peak[c];
-		}
-	}
-
-	/* Term computation (FIX4). With dangerous-segment instances
-	 * registered, sequential dangerous segments multiply per INSTANCE:
-	 * the largest instance's run-sum — which alone carries the starts/
-	 * backreference factors and the sum over every subject run (see
-	 * the block comment for why the factors apply once) — times
-	 * binomial(maxRun+count, count) for every other instance; the
-	 * gmatch per-iteration term applies the partition factor to every
-	 * instance. Products saturate and stop early once past `remaining`
-	 * (the precharge trips regardless of the exact value); a cap hit
-	 * during registration (event, shape or instance) saturates. */
-	if (saturated) {
-		firstTerm = _LUAQ_TERM_SAT;
-		itTerm = _LUAQ_TERM_SAT;
-	} else if (ninst > 0) {
-		size_t s;
-		size_t maxi = 0;
-		size_t t;
-		for (s = 0; s < nshapes; ++s) {
-			/* one cached scan per distinct shape: E = the count plus
-			 * this call shape's starts/backref factors */
-			uint64_t e = shapes[s].count + (startsFactor ? 1 : 0) + (hasBackref ? 1 : 0);
-			shapes[s].runSum = _luaQRunTermSum(shapes[s].bits, subject, nEff, e, remaining, &shapes[s].maxRun, &shapes[s].over);
-		}
-		for (t = 1; t < ninst; ++t) {
-			if (shapes[insts[t]].runSum > shapes[insts[maxi]].runSum) {
-				maxi = t;
-			}
-		}
-		firstTerm = shapes[insts[maxi]].runSum;
-		if (!firstTerm) {
-			firstTerm = 1; /* zero run-sums floor at 1, like the old product's t?1:1 */
-		}
-		for (t = 0; t < ninst && firstTerm <= remaining; ++t) {
-			uint64_t f;
-			if (t == maxi) {
-				continue;
-			}
-			f = _luaQBinomial((uint64_t) shapes[insts[t]].maxRun + shapes[insts[t]].count, shapes[insts[t]].count);
-			firstTerm = _luaQMulSat(firstTerm, f ? f : 1);
-		}
-		/* gmatch per-iteration: one start's backtracking — the
-		 * partition factor of EVERY instance, no starts/backref
-		 * factor */
-		itTerm = 1;
-		for (t = 0; t < ninst && itTerm <= remaining; ++t) {
-			uint64_t f = _luaQBinomial((uint64_t) shapes[insts[t]].maxRun + shapes[insts[t]].count, shapes[insts[t]].count);
-			itTerm = _luaQMulSat(itTerm, f ? f : 1);
-		}
-	} else {
-	/* Candidates (the no-instance path): bytes with a nonzero peak,
-	 * deduplicated by their segment intersection (identical bitmaps
-	 * share one subject scan), at most _LUAQ_CAND_MAX distinct shapes
-	 * (a contrived pattern with more gets the saturated term —
-	 * conservative). Reaching here means no dangerous segment was ever
-	 * closed: every "suffix candidate" of the previous model would
-	 * have registered an instance (a mid-pattern closing or the
-	 * end-of-pattern flush is exactly that condition), so this block
-	 * degenerates to the linear R/16 charges — the suffix/product
-	 * branch is kept as the belt-and-braces mirror of the old
-	 * semantics. */
+	/* FIX6 pre-scan setup: the no-instance candidate list, the literal
+	 * gate item and the %b presence are all known WITHOUT touching the
+	 * subject, so the number of subject scans the term computation
+	 * below would run (distinct-shape run-sum scans + candidate linear/
+	 * suffix scans + the %b run scan + the literal gate count scan) is
+	 * known up front. The scan charge — extraScans * nEff/2, the scans
+	 * beyond the one the base nEff/16 charge already covers; measured
+	 * 64M scan byte-checks = 246 ms, ~0.38 budget units per check at
+	 * the 5M/50 ms default, so /2 is the conservative round number — is
+	 * PRE-CHECKED against `remaining` before any of them runs: a budget
+	 * that cannot pay for the estimator's own scans gets saturated
+	 * terms and NO subject scan at all (a saturated registration branch
+	 * runs no scans either; neither surfaces a scan charge). Otherwise
+	 * the charge is surfaced through *scanCharge and paid by the caller
+	 * where the analysis ran. */
 	{
-		struct {
-			uint16_t cnt;
-			int lastQuant;
-			uint8_t bits[32];
-		} cands[_LUAQ_CAND_MAX];
-		size_t ncands = 0;
-		bool overflow = false;
-		size_t k;
 		for (c = 0; c < 256; ++c) {
 			size_t pos;
 			bool dup = false;
@@ -1751,125 +1848,266 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 				memcpy(cands[pos].bits, peakInter[c], 32);
 				++ncands;
 			} else {
-				overflow = true;
+				candOverflow = true;
 			}
 		}
-		if (overflow) {
-			firstTerm = _LUAQ_TERM_SAT;
-			itTerm = _LUAQ_TERM_SAT;
-		} else {
-			/* Sequential dangerous segments multiply each other's
-			 * attempts ('a*a*cb*b*d' over a^n c b^n partitions both
-			 * runs), so suffix-candidate terms combine as a product,
-			 * not a max (coordinator fix). Linear candidates only
-			 * matter when no suffix candidate exists. */
-			uint64_t prodTerm = 1;
-			uint64_t prodIter = 1;
-			uint64_t linTerm = 0;
-			uint64_t linIter = 0;
-			bool hasSuffix = false;
-			for (k = 0; k < ncands; ++k) {
-				bool suffix = cands[k].lastQuant >= 0 && cands[k].lastQuant < (int) n && hasMandAfter[cands[k].lastQuant];
-				if (suffix) {
-					hasSuffix = true;
-					/* catastrophic shape: partitions of every run among
-					 * the E backtracking choices, summed over runs */
-					uint64_t e = cands[k].cnt + (startsFactor ? 1 : 0) + (hasBackref ? 1 : 0);
-					bool over;
-					size_t maxRun = 0;
-					uint64_t t = _luaQRunTermSum(cands[k].bits, subject, nEff, e, remaining, &maxRun, &over);
-					prodTerm = over ? _LUAQ_TERM_SAT : _luaQMulSat(prodTerm, t ? t : 1);
-					/* gmatch per-iteration: one start's backtracking
-					 * (no starts/backref factor) */
-					t = over ? _LUAQ_TERM_SAT : _luaQBinomial(maxRun + cands[k].cnt, cands[k].cnt);
-					prodIter = _luaQMulSat(prodIter, t ? t : 1);
-				} else {
-					/* linear: one pass over the run (R/16). The limit is
-					 * clamped to the subject length (a run cannot be
-					 * longer, and size_t is 32-bit on wasm). */
-					uint64_t linLimit = remaining > _LUAQ_TERM_SAT / 16 - 16 ? (uint64_t) nEff : remaining * 16 + 16;
-					if (linLimit > (uint64_t) nEff) {
-						linLimit = nEff;
-					}
-					bool over;
-					size_t run = _luaQLongestRun(cands[k].bits, subject, nEff, (size_t) linLimit, &over);
-					uint64_t t = over ? _LUAQ_TERM_SAT : (uint64_t) run / 16;
-					if (t > linTerm) {
-						linTerm = t;
-					}
-					if (t > linIter) {
-						linIter = t;
-					}
+	}
+	/* FIX6 literal gate: the first item that can gate candidate starts.
+	 * Leading captures, %f frontiers and CAN-EMPTY quantified CHAR items
+	 * ('*', '-', '?') are skipped — they can match empty, so they do
+	 * not gate where a match may begin; this is exactly the escape of
+	 * the FIX6 re-review (a long literal run behind a leading "b*"
+	 * recursively compared ~5000 items at every start while the literal
+	 * scan — then still gated on qmax==0 — never fired). The gate is
+	 * the first MANDATORY CHAR item (quant 0 or '+'); hitting a blocker
+	 * (%b, a backreference, the '$' anchor) or running out of items
+	 * first leaves gateIdx == n: every start is a candidate (F = nEff,
+	 * no scan). */
+	gateIdx = n;
+	{
+		size_t fi = 0;
+		while (fi < n) {
+			const struct _luaQItem* git = &items[fi];
+			if (git->kind == _LUAQ_IT_CAP_OPEN || git->kind == _LUAQ_IT_CAP_CLOSE
+			    || git->kind == _LUAQ_IT_FRONTIER
+			    || (git->kind == _LUAQ_IT_CHAR && (git->quant == '*' || git->quant == '-' || git->quant == '?'))) {
+				++fi;
+				continue;
+			}
+			if (git->kind == _LUAQ_IT_CHAR) {
+				gateIdx = fi; /* quant 0 or '+': the first mandatory CHAR item */
+			}
+			break; /* the gate item, or a blocker: %b / backref / '$' */
+		}
+	}
+	{
+		int w;
+		for (w = 0; w < 32; ++w) {
+			if (balanceBits[w]) {
+				hasBalance = true;
+				break;
+			}
+		}
+	}
+	if (!saturated) {
+		size_t scans = 0;
+		if (ninst > 0) {
+			scans = nshapes; /* one cached run-sum scan per distinct shape */
+		} else if (!candOverflow) {
+			scans = ncands; /* one linear/suffix scan per candidate */
+		}
+		if (hasBalance) {
+			++scans;
+		}
+		if (startsFactor && gateIdx < n) {
+			++scans; /* the literal gate count scan */
+		}
+		if (scans) {
+			/* one scan is already covered by the base nEff/16 charge */
+			scanChargeVal = (uint64_t) (scans - 1) * (uint64_t) nEff / 2;
+		}
+		if (scanChargeVal > remaining) {
+			/* the budget cannot pay for the estimator's own scans:
+			 * saturate the terms, run NO subject scan at all and
+			 * surface no scan charge (nothing ran) — the precharge
+			 * trips on the saturated term */
+			scanTrip = true;
+			scanChargeVal = 0;
+		}
+	}
+
+	/* Term computation (FIX4). With dangerous-segment instances
+	 * registered, sequential dangerous segments multiply per INSTANCE:
+	 * the largest instance's run-sum — which alone carries the starts/
+	 * backreference factors and the sum over every subject run (see
+	 * the block comment for why the factors apply once) — times
+	 * binomial(maxRun+count, count) for every other instance; the
+	 * gmatch per-iteration term applies the partition factor to every
+	 * instance. Products saturate and stop early once past `remaining`
+	 * (the precharge trips regardless of the exact value); a cap hit
+	 * during registration (event, shape or instance) saturates. FIX6:
+	 * a scan-charge pre-check trip saturates the same way, and the
+	 * candidate overflow moved into the chain (the gathering ran
+	 * above, before any scan). */
+	if (saturated || scanTrip) {
+		firstTerm = _LUAQ_TERM_SAT;
+		itTerm = _LUAQ_TERM_SAT;
+	} else if (ninst > 0) {
+		size_t s;
+		size_t maxi = 0;
+		size_t t;
+		for (s = 0; s < nshapes; ++s) {
+			/* one cached scan per distinct shape: E = the count plus
+			 * this call shape's starts/backref factors */
+			uint64_t e = shapes[s].count + (startsFactor ? 1 : 0) + (hasBackref ? 1 : 0);
+			shapes[s].runSum = _luaQRunTermSum(shapes[s].bits, subject, nEff, e, remaining, &shapes[s].maxRun, &shapes[s].over);
+		}
+		for (t = 1; t < ninst; ++t) {
+			if (shapes[insts[t]].runSum > shapes[insts[maxi]].runSum) {
+				maxi = t;
+			}
+		}
+		firstTerm = shapes[insts[maxi]].runSum;
+		if (!firstTerm) {
+			firstTerm = 1; /* zero run-sums floor at 1, like the old product's t?1:1 */
+		}
+		for (t = 0; t < ninst && firstTerm <= remaining; ++t) {
+			uint64_t f;
+			if (t == maxi) {
+				continue;
+			}
+			f = _luaQBinomial((uint64_t) shapes[insts[t]].maxRun + shapes[insts[t]].count, shapes[insts[t]].count);
+			firstTerm = _luaQMulSat(firstTerm, f ? f : 1);
+		}
+		/* gmatch per-iteration: one start's backtracking — the
+		 * partition factor of EVERY instance, no starts/backref
+		 * factor */
+		itTerm = 1;
+		for (t = 0; t < ninst && itTerm <= remaining; ++t) {
+			uint64_t f = _luaQBinomial((uint64_t) shapes[insts[t]].maxRun + shapes[insts[t]].count, shapes[insts[t]].count);
+			itTerm = _luaQMulSat(itTerm, f ? f : 1);
+		}
+	} else if (candOverflow) {
+		/* > _LUAQ_CAND_MAX distinct peak shapes: a contrived pattern —
+		 * the saturated term, conservative, like the previous model's
+		 * candidate overflow; the gathering above ran no subject scan
+		 * for them. */
+		firstTerm = _LUAQ_TERM_SAT;
+		itTerm = _LUAQ_TERM_SAT;
+	} else {
+	/* Candidates (the no-instance path): bytes with a nonzero peak,
+	 * deduplicated by their segment intersection (identical bitmaps
+	 * share one subject scan), at most _LUAQ_CAND_MAX distinct shapes
+	 * (a contrived pattern with more gets the saturated term —
+	 * conservative). Reaching here means no dangerous segment was ever
+	 * closed: every "suffix candidate" of the previous model would
+	 * have registered an instance (a mid-pattern closing or the
+	 * end-of-pattern flush is exactly that condition), so this block
+	 * degenerates to the linear R/16 charges — the suffix/product
+	 * branch is kept as the belt-and-braces mirror of the old
+	 * semantics. */
+	{
+		size_t k;
+		/* Sequential dangerous segments multiply each other's
+		 * attempts ('a*a*cb*b*d' over a^n c b^n partitions both
+		 * runs), so suffix-candidate terms combine as a product,
+		 * not a max (coordinator fix). Linear candidates only
+		 * matter when no suffix candidate exists. */
+		uint64_t prodTerm = 1;
+		uint64_t prodIter = 1;
+		uint64_t linTerm = 0;
+		uint64_t linIter = 0;
+		bool hasSuffix = false;
+		for (k = 0; k < ncands; ++k) {
+			bool suffix = cands[k].lastQuant >= 0 && cands[k].lastQuant < (int) n && hasMandAfter[cands[k].lastQuant];
+			if (suffix) {
+				hasSuffix = true;
+				/* catastrophic shape: partitions of every run among
+				 * the E backtracking choices, summed over runs */
+				uint64_t e = cands[k].cnt + (startsFactor ? 1 : 0) + (hasBackref ? 1 : 0);
+				bool over;
+				size_t maxRun = 0;
+				uint64_t t = _luaQRunTermSum(cands[k].bits, subject, nEff, e, remaining, &maxRun, &over);
+				prodTerm = over ? _LUAQ_TERM_SAT : _luaQMulSat(prodTerm, t ? t : 1);
+				/* gmatch per-iteration: one start's backtracking
+				 * (no starts/backref factor) */
+				t = over ? _LUAQ_TERM_SAT : _luaQBinomial(maxRun + cands[k].cnt, cands[k].cnt);
+				prodIter = _luaQMulSat(prodIter, t ? t : 1);
+			} else {
+				/* linear: one pass over the run (R/16). The limit is
+				 * clamped to the subject length (a run cannot be
+				 * longer, and size_t is 32-bit on wasm). */
+				uint64_t linLimit = remaining > _LUAQ_TERM_SAT / 16 - 16 ? (uint64_t) nEff : remaining * 16 + 16;
+				if (linLimit > (uint64_t) nEff) {
+					linLimit = nEff;
+				}
+				bool over;
+				size_t run = _luaQLongestRun(cands[k].bits, subject, nEff, (size_t) linLimit, &over);
+				uint64_t t = over ? _LUAQ_TERM_SAT : (uint64_t) run / 16;
+				if (t > linTerm) {
+					linTerm = t;
+				}
+				if (t > linIter) {
+					linIter = t;
 				}
 			}
-			firstTerm = hasSuffix ? prodTerm : linTerm;
-			itTerm = hasSuffix ? prodIter : linIter;
 		}
+		firstTerm = hasSuffix ? prodTerm : linTerm;
+		itTerm = hasSuffix ? prodIter : linIter;
 	}
 	}
 
 	/* %b balanced items: an unanchored %b() over '((((…' is O(n^2) —
-	 * every start rescans to the end of the subject. */
-	{
-		int w;
-		bool has = false;
-		for (w = 0; w < 32; ++w) {
-			if (balanceBits[w]) {
-				has = true;
-				break;
-			}
+	 * every start rescans to the end of the subject. The presence check
+	 * is hoisted above the term computation (the scan pre-check counts
+	 * the balance scan); saturated / scan-tripped branches and the
+	 * no-instance candidate-overflow branch (whose terms are already
+	 * saturated) skip it — nothing a scan could still add is below any
+	 * limit, and no scan charge was surfaced for a scan that does not
+	 * run. With instances registered the gathering's overflow flag is
+	 * irrelevant (the candidates path is not taken). */
+	if (hasBalance && !saturated && !scanTrip && !(ninst == 0 && candOverflow)) {
+		uint64_t eb = 1 + (startsFactor ? 1 : 0);
+		bool over;
+		size_t rb = 0;
+		uint64_t t = _luaQRunTermSum(balanceBits, subject, nEff, eb, remaining, &rb, &over);
+		if (over) {
+			firstTerm = _LUAQ_TERM_SAT;
+		} else if (firstTerm > 1) {
+			/* a balance scan sequential with a dangerous segment
+			 * multiplies its attempts, like another segment */
+			firstTerm = _luaQMulSat(firstTerm, t ? t : 1);
+		} else if (t > firstTerm) {
+			firstTerm = t;
 		}
-		if (has) {
-			uint64_t eb = 1 + (startsFactor ? 1 : 0);
-			bool over;
-			size_t rb = 0;
-			uint64_t t = _luaQRunTermSum(balanceBits, subject, nEff, eb, remaining, &rb, &over);
-			if (over) {
-				firstTerm = _LUAQ_TERM_SAT;
-			} else if (firstTerm > 1) {
-				/* a balance scan sequential with a dangerous segment
-				 * multiplies its attempts, like another segment */
-				firstTerm = _luaQMulSat(firstTerm, t ? t : 1);
-			} else if (t > firstTerm) {
-				firstTerm = t;
-			}
-			/* per-iteration: one start's balance scan is linear in the
-			 * run it walks */
-			t = over ? _LUAQ_TERM_SAT : (uint64_t) rb / 16;
-			if (t > itTerm) {
-				itTerm = t;
-			}
+		/* per-iteration: one start's balance scan is linear in the
+		 * run it walks */
+		t = over ? _LUAQ_TERM_SAT : (uint64_t) rb / 16;
+		if (t > itTerm) {
+			itTerm = t;
 		}
 	}
 
-	/* Patterns without quantified items: the literal-scan shape for
-	 * every start position (F * plenEff/16, F = subject bytes matching
-	 * the first item — the same shape as plain find; FIX5 removed the
-	 * old min(plenEff,64) width cap: the literal matcher compares up to
-	 * the WHOLE pattern at every candidate start, so the honest charge
-	 * scales with the full width — a 10001-byte needle-shaped pattern
-	 * over a homogeneous 100000-byte subject escaped the capped charge
-	 * at 344-372 ms per call. A leading %f/%( skip is kept: the first
-	 * consuming item after a leading frontier is still the literal
-	 * scan's F byte), or one plen-sized attempt when anchored. The
-	 * candidate count stops at fcap = remaining*16/plenEff + 1, so a
-	 * non-overflowing f keeps f * plenEff <= ~remaining*16 + plenEff —
-	 * the charge saturates instead of overflowing when plenEff alone
-	 * exceeds remaining*16 (plain needles have no pattern cap at all,
-	 * the same arithmetic guards the plain-find branch). This is a
-	 * conservative worst case: a long needle that would actually match
-	 * with a modest F can be rejected (see LUA_BRIDGE.md). */
-	if (qmax == 0) {
+	/* FIX6: the literal-scan term now applies to EVERY pattern, not
+	 * just quantifier-free ones (the old qmax==0 gate let a long
+	 * literal run behind a can-empty quantifier escape the charge:
+	 * "b*" .. rep("a",5000) .. "b" over rep("a",100000) closed only its
+	 * tiny b* segment — runSum 0 over an all-'a' subject, a 3-unit
+	 * term — while every start recursively compared ~5000 literal
+	 * items: 2.85 s per frame, 11.4 s at load, measured). The pattern
+	 * matcher is recursive per item, ~9x slower per compare than plain
+	 * lmemfind in the probe (5e8 item steps = 2.85 s), so the divisor
+	 * is 4, not the plain find 16: F * plenEff/4 charges 125M units
+	 * for the probe shape — containing the 5M frame budget AND the 50M
+	 * load budget of a single load call (/16 = 31M would pass the load
+	 * budget and burn). F = subject bytes in the GATE item's charset
+	 * (the gate search above); with no gate item every start is a
+	 * candidate and F = nEff with no scan. The candidate count stops
+	 * at fcap = remaining*4/plenEff + 1, so a non-overflowing f keeps
+	 * f * plenEff <= ~remaining*4 + plenEff — the charge saturates
+	 * instead of overflowing when the width alone exceeds 4x the
+	 * remaining budget (the same arithmetic guards the plain-find
+	 * branch at /16). Anchored patterns (startsFactor false) keep the
+	 * plenEff/16 single-attempt floor and pay no scan charge.
+	 * Conservative worst case: a long needle-shaped pattern that
+	 * would actually match with a modest F can be rejected (the
+	 * fidelity fixtures pin the passing side; see LUA_BRIDGE.md). */
+	if (!saturated && !scanTrip && !(ninst == 0 && candOverflow)) {
 		if (startsFactor) {
-			size_t fi = 0;
-			while (fi < n && (items[fi].kind == _LUAQ_IT_CAP_OPEN || items[fi].kind == _LUAQ_IT_CAP_CLOSE || items[fi].kind == _LUAQ_IT_FRONTIER)) {
-				++fi;
-			}
-			if (fi < n && items[fi].kind == _LUAQ_IT_CHAR) {
-				uint64_t fcap = remaining > _LUAQ_TERM_SAT / 16 ? _LUAQ_TERM_SAT : remaining * 16 / plenEff + 1;
+			if (gateIdx < n) {
+				uint64_t fcap = remaining > _LUAQ_TERM_SAT / 4 ? _LUAQ_TERM_SAT : remaining * 4 / plenEff + 1;
 				bool over;
-				uint64_t f = _luaQCountInSet(items[fi].bits, subject, nEff, fcap, &over);
-				uint64_t t = over ? _LUAQ_TERM_SAT : f * plenEff / 16;
+				uint64_t f = _luaQCountInSet(items[gateIdx].bits, subject, nEff, fcap, &over);
+				uint64_t t = over ? _LUAQ_TERM_SAT : f * plenEff / 4;
+				if (t > firstTerm) {
+					firstTerm = t;
+				}
+			} else if (plenEff) {
+				/* blocker or all-can-empty prefix: every start is a
+				 * candidate, no scan needed (saturation-guarded: the
+				 * callers cap the subject, this is belt and braces) */
+				uint64_t t = (uint64_t) nEff > _LUAQ_TERM_SAT / (uint64_t) plenEff ?
+					_LUAQ_TERM_SAT : (uint64_t) nEff * (uint64_t) plenEff / 4;
 				if (t > firstTerm) {
 					firstTerm = t;
 				}
@@ -1886,6 +2124,9 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 	*term = firstTerm;
 	if (iterTerm) {
 		*iterTerm = itTerm;
+	}
+	if (scanCharge) {
+		*scanCharge = scanChargeVal;
 	}
 	return true;
 }
@@ -2110,20 +2351,28 @@ static int _luaQuotaCoWrap(lua_State* lua) {
  *    actual allocation again — deliberate double accounting);
  *  - string.find/match/gmatch/gsub: the pattern charge model (base
  *    #s/16 + #p/16 + 1 plus the segment/binomial backtracking term of
- *    the pattern estimator above, plus the estimator's own plen*64
+ *    the pattern estimator above, plus the estimator's own plen*128
  *    analysis charge — pre-checked before the analysis runs on every
  *    analysis path: find/match/gsub pre-charge, gmatch creation, and
- *    the lazy first-armed-iteration of unarmed-created iterators; plain
+ *    the lazy first-armed-iteration of unarmed-created iterators —
+ *    plus FIX6's scan charge extraScans*#s/2 for the estimator's
+ *    subject scans, likewise pre-checked inside the analyzer; plain
  *    find charges the literal-scan shape F*#needle/16 instead, with no
- *    analysis and no width cap; gmatch wraps the returned iterator so
- *    every step is charged; patterns over _LUAQ_PATTERN_MAX bytes are
- *    rejected while a limit is armed);
+ *    analysis and no width cap; unanchored patterns additionally pay
+ *    the literal-scan term F*#p/4 of the GATE item (FIX6); gmatch
+ *    wraps the returned iterator so every step is charged, the full
+ *    first-iteration charge applying once per invocation (FIX6 serial);
+ *    patterns over _LUAQ_PATTERN_MAX bytes and subjects over
+ *    _LUAQ_PATTERN_SUBJECT_MAX bytes are rejected while a limit is
+ *    armed);
  *  - string.format: (format + string args)/16 + max parsed
- *    width/precision /16;
+ *    width/precision /16 — string args at /2 when the format has a
+ *    valid %q conversion (FIX6: the per-byte escape walk);
  *  - string.byte: range/4; string.pack/unpack/packsize: format and
  *    string-argument bytes/16;
  *  - table.sort: n*ceil(log2(n+1)) comparisons plus the memcmp prefix
- *    term from sampled element lengths; table.move/insert/remove/
+ *    term from the max element length of ALL elements (FIX6; userdata
+ *    with __len keeps no length term); table.move/insert/remove/
  *    unpack/concat: shifted/range/element counts;
  *  - utf8.len/codepoint/offset: subject/16; tonumber (string):
  *    len/16; rawequal (two strings): min(len)/16.
@@ -2269,7 +2518,8 @@ static size_t _luaQEndpos(lua_Integer pos, size_t len) {
 
 /* base + backtracking term for one pattern call (find/match/gsub
  * shape), or the literal-scan shape when `findPlain`. Handles the
- * documented pattern-length cap and the unlimited fast path. Returns 0
+ * documented pattern-length cap, the FIX6 subject cap and the
+ * unlimited fast path. Returns 0
  * to continue; otherwise the caller returns the value (quota error
  * raised, nothing delegated). */
 static int _luaQuotaPatternPrecharge(lua_State* lua, struct mScriptEngineContextLua* luaContext, const char* s, size_t nEff, const char* p, size_t plen, bool findPlain, bool anchored, bool startsFactor) {
@@ -2318,29 +2568,46 @@ static int _luaQuotaPatternPrecharge(lua_State* lua, struct mScriptEngineContext
 		luaContext->quotaExceeded = true;
 		return _luaQuotaRaise(lua, "mQMsgWork");
 	}
-	/* FIX5: the estimator's own CPU is charged (plenEff*64) and
+	if (nEff > _LUAQ_PATTERN_SUBJECT_MAX) {
+		/* FIX6 documented cap: reject before ANY analysis/scan — the
+		 * estimator's subject scans are each O(nEff) and up to ~18 of
+		 * them run per analysis (8 distinct shapes + candidates + %b +
+		 * the literal gate count); an 8-shape pattern over an
+		 * unanchored z^8M subject must not buy 246 ms of estimator
+		 * scans per call. Plain find never reaches here (lmemfind +
+		 * the F*plen/16 charge above), and an init offset that brings
+		 * nEff under the cap passes — the caller computes nEff. */
+		luaContext->quotaExceeded = true;
+		return _luaQuotaRaise(lua, "mQMsgWork");
+	}
+	/* FIX5/FIX6: the estimator's own CPU is charged (plenEff*128 —
+	 * raised from 64 in FIX6, see _LUAQ_ANALYSIS_CHARGE_PER_BYTE) and
 	 * PRE-CHECKED before the analysis runs — a budget that cannot even
 	 * pay base+analysis is charged that much and trips WITHOUT
 	 * analyzing, so the estimator's O(items x 256) scan never burns CPU
 	 * the caller has not paid for (a loop of calls with a pattern at
-	 * the 16384-byte cap exhausts the 5M frame budget in ~5 calls,
+	 * the 16384-byte cap exhausts the 5M frame budget in ~2 calls,
 	 * later ones tripping before the scan). The pre-check mirrors
 	 * _luaQuotaCharge's own boundary (the min of the per-invocation and
 	 * batch-aggregate remainders, tripping at >=), so it predicts the
 	 * single cap-semantics precharge below exactly; on success the
-	 * analysis runs and base+analysis+term is charged once (the ~2x
-	 * cap still applies to that one charge, keeping instructionLast
-	 * readable). */
+	 * analysis runs and base+analysis+term+scanCharge is charged once
+	 * (the ~2x cap still applies to that one charge, keeping
+	 * instructionLast readable). The SCAN charge (extraScans*nEff/2)
+	 * is surfaced separately by the analyzer and pre-checked inside it
+	 * — a budget that cannot pay for the subject scans gets saturated
+	 * terms and no scan runs at all. */
 	uint64_t analysis = _luaQAnalysisCharge(plenEff);
 	uint64_t remaining = _luaQuotaRemaining(luaContext);
 	if (base + analysis >= remaining) {
 		return _luaQuotaPrecharge(lua, luaContext, base + analysis);
 	}
 	uint64_t term = 0;
-	if (!_luaQuotaAnalyzePattern(s, nEff, p, plen, anchored, startsFactor, remaining, &term, NULL)) {
+	uint64_t scanCharge = 0;
+	if (!_luaQuotaAnalyzePattern(s, nEff, p, plen, anchored, startsFactor, remaining, &term, NULL, &scanCharge)) {
 		return 0; /* item allocation failed: delegate uncharged (fail-open) */
 	}
-	return _luaQuotaPrecharge(lua, luaContext, base + analysis + term);
+	return _luaQuotaPrecharge(lua, luaContext, base + analysis + term + scanCharge);
 }
 
 
@@ -2573,13 +2840,19 @@ static int _luaQuotaStringMatch(lua_State* lua) {
 }
 
 /* The gmatch iterator wrapper (upvalues: engine context, the original
- * iterator closure, the state table). Charging: the first iteration
- * carries the full dangerous term (it scans from the start position),
- * later ones the per-start term; once the original has returned
- * nothing, only a token counter charge remains — and the wrapper then
- * returns no values itself, which is observably identical to stock
- * 5.4 (after a not-found call the original's next scan repeats and
- * finds the same lastmatch, i.e. also nothing). */
+ * iterator closure, the state table). Charging: an iteration that is
+ * the first EVER or the first of its INVOCATION carries the full
+ * dangerous term c1 (FIX6: the state table remembers, in "k", the
+ * invocation serial in which c1 was last paid — every external entry
+ * means a fresh budget, so the first iteration of each frame pays the
+ * full scan estimate again; a one-match-per-frame gmatch over a
+ * candidate-rich subject is charged the full estimate every frame,
+ * conservative by design), later iterations of the same invocation the
+ * per-start term c2; once the original has returned nothing, only a
+ * token counter charge remains — and the wrapper then returns no
+ * values itself, which is observably identical to stock 5.4 (after a
+ * not-found call the original's next scan repeats and finds the same
+ * lastmatch, i.e. also nothing). */
 static int _luaQuotaGmatchIter(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
 	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
@@ -2587,8 +2860,8 @@ static int _luaQuotaGmatchIter(lua_State* lua) {
 		return trip;
 	}
 	if (luaContext->invokeDepth == 0) {
-		/* host setup never charges (the wrapper is still installed so a
-		 * later re-enable cannot skip it) */
+		/* host setup never charges and changes no state (the wrapper is
+		 * still installed so a later re-enable cannot skip it) */
 		int nargs = lua_gettop(lua);
 		lua_pushvalue(lua, lua_upvalueindex(2));
 		lua_insert(lua, 1);
@@ -2601,7 +2874,13 @@ static int _luaQuotaGmatchIter(lua_State* lua) {
 	bool first = lua_toboolean(lua, -1) != 0;
 	lua_getfield(lua, lua_upvalueindex(3), "z");
 	bool lazy = lua_toboolean(lua, -1) != 0;
-	lua_pop(lua, 3);
+	/* FIX6: the serial of the invocation in which c1 was last paid (0 =
+	 * never; the context serial starts at 1 and bumps at every external
+	 * entry). Read before the lazy block — the lazy analysis never
+	 * touches it. */
+	lua_getfield(lua, lua_upvalueindex(3), "k");
+	lua_Integer paidSerial = lua_tointeger(lua, -1);
+	lua_pop(lua, 4);
 	if (done) {
 		/* token charge only; the count hook catches any loop that keeps
 		 * calling a finished iterator */
@@ -2623,16 +2902,19 @@ static int _luaQuotaGmatchIter(lua_State* lua) {
 		size_t lp = 0;
 		const char* s = lua_tolstring(lua, -2, &ls);
 		const char* p = lua_tolstring(lua, -1, &lp);
-		if (p && lp > _LUAQ_PATTERN_MAX) {
+		if (p && (lp > _LUAQ_PATTERN_MAX || ls > _LUAQ_PATTERN_SUBJECT_MAX)) {
+			/* the documented pattern/subject caps (FIX6: the lazy path
+			 * checks the subject cap too — a >1 MiB subject iterator
+			 * must not reach the lazy analysis) */
 			lua_pop(lua, 3);
 			luaContext->quotaExceeded = true;
 			return _luaQuotaRaise(lua, "mQMsgWork");
 		}
 		if (s && p) {
-			/* FIX5: the analysis itself is paid for BEFORE it runs
-			 * (lp*64 — see _LUAQ_ANALYSIS_CHARGE_PER_BYTE), so a budget
+			/* FIX5/FIX6: the analysis itself is paid for BEFORE it runs
+			 * (lp*128 — see _LUAQ_ANALYSIS_CHARGE_PER_BYTE), so a budget
 			 * that cannot pay for the estimator never burns its CPU.
-			 * A trip here returns with "z" still set and first/done
+			 * A trip here returns with "z" still set and first/done/k
 			 * untouched: the retry next frame re-enters this same
 			 * pre-charge (the analysis has not run), so it can never
 			 * run uncharged, and the iterator is neither marked done
@@ -2644,8 +2926,14 @@ static int _luaQuotaGmatchIter(lua_State* lua) {
 			}
 			uint64_t ft = 0;
 			uint64_t it = 0;
-			_luaQuotaAnalyzePattern(s, ls, p, lp, false, true, _luaQuotaRemaining(luaContext), &ft, &it);
-			lua_pushinteger(lua, (lua_Integer) (4 + ft));
+			uint64_t sc = 0;
+			_luaQuotaAnalyzePattern(s, ls, p, lp, false, true, _luaQuotaRemaining(luaContext), &ft, &it, &sc);
+			/* FIX6: the scan charge is folded into the stored c1 — the
+			 * scans ran in THIS iteration, and the c1 charge below is
+			 * what pays for them (later invocations re-pay it as part
+			 * of c1, the same conservative repetition as the literal
+			 * term itself; no double count within one iteration). */
+			lua_pushinteger(lua, (lua_Integer) (4 + ft + sc));
 			lua_setfield(lua, lua_upvalueindex(3), "c1");
 			lua_pushinteger(lua, (lua_Integer) (4 + it));
 			lua_setfield(lua, lua_upvalueindex(3), "c2");
@@ -2654,14 +2942,23 @@ static int _luaQuotaGmatchIter(lua_State* lua) {
 		lua_pushboolean(lua, false);
 		lua_setfield(lua, lua_upvalueindex(3), "z");
 	}
-	lua_getfield(lua, lua_upvalueindex(3), first ? "c1" : "c2");
+	/* FIX6: the full first-scan charge c1 applies when this iteration
+	 * is the first ever (the "f" flag) OR the first of its invocation
+	 * (the stored serial differs from the current one) — every external
+	 * entry resets the budget, so the match-then-failing-tail shape
+	 * pays the full scan estimate again in each later frame and trips
+	 * up front instead of burning the tail scan under-charged. */
+	bool chargeFull = first || paidSerial != (lua_Integer) luaContext->invocationSerial;
+	lua_getfield(lua, lua_upvalueindex(3), chargeFull ? "c1" : "c2");
 	uint64_t charge = (uint64_t) lua_tointeger(lua, -1);
 	lua_pop(lua, 1);
 	/* Coordinator fix: the first flag is cleared only after the delegate
 	 * actually ran (below). Clearing it before the pre-charge let a
 	 * retry after a quota trip re-enter with the small per-iteration
 	 * charge while the iterator position had never advanced — the full
-	 * first-scan backtracking then ran under-charged. */
+	 * first-scan backtracking then ran under-charged. FIX6: the stored
+	 * serial "k" follows the same rule — a pre-charge trip must retry
+	 * with c1 next frame. */
 	trip = _luaQuotaPrecharge(lua, luaContext, charge);
 	if (trip) {
 		return trip;
@@ -2677,6 +2974,10 @@ static int _luaQuotaGmatchIter(lua_State* lua) {
 	if (first) {
 		lua_pushboolean(lua, false);
 		lua_setfield(lua, lua_upvalueindex(3), "f");
+	}
+	if (chargeFull) {
+		lua_pushinteger(lua, (lua_Integer) luaContext->invocationSerial);
+		lua_setfield(lua, lua_upvalueindex(3), "k");
 	}
 	if (nres == 0) {
 		/* the original found nothing: mark done for every later call */
@@ -2694,8 +2995,10 @@ static int _luaQuotaGmatchIter(lua_State* lua) {
 
 /* string.gmatch: the original builds its iterator lazily (matching
  * happens per call), so creation charges the base plus the analysis
- * charge (FIX5: the estimator runs and is paid at creation — creating
- * iterators in a loop cannot burn uncharged estimator CPU) and the
+ * charge and the FIX6 scan charge (FIX5: the estimator runs and is
+ * paid at creation — creating iterators in a loop cannot burn
+ * uncharged estimator CPU; FIX6: the estimator's subject scans are
+ * paid at creation too, where they ran) and the
  * returned iterator is wrapped so every step is charged. Iterators
  * created while no limit is armed defer their analysis to the first
  * iteration under an armed limit (see _luaQuotaGmatchIter) so the
@@ -2716,23 +3019,36 @@ static int _luaQuotaStringGmatch(lua_State* lua) {
 			uint64_t base = ls / _LUAQ_WORK_CHARGE_DIVISOR + lp / _LUAQ_WORK_CHARGE_DIVISOR + 1;
 			uint64_t firstTerm = 0;
 			uint64_t iterTerm = 0;
+			uint64_t scanCharge = 0;
 			bool analyzed = false;
 			if (luaContext->instructionLimit) {
-				if (lp > _LUAQ_PATTERN_MAX) {
+				if (lp > _LUAQ_PATTERN_MAX || ls > _LUAQ_PATTERN_SUBJECT_MAX) {
+					/* the documented pattern cap and the FIX6 subject
+					 * cap: reject BEFORE any analysis/scan (creating
+					 * iterators in a loop over an over-cap subject must
+					 * not buy estimator scans per creation) */
 					luaContext->quotaExceeded = true;
 					return _luaQuotaRaise(lua, "mQMsgWork");
 				}
-				/* FIX5: the analysis charge (lp*64) is pre-checked and
-				 * paid at CREATION, not deferred to the first
+				/* FIX5/FIX6: the analysis charge (lp*128) is pre-checked
+				 * and paid at CREATION, not deferred to the first
 				 * iteration — creating iterators in a loop must pay
 				 * for the estimator CPU every creation burns. A budget
 				 * that cannot pay base+analysis is charged that much
 				 * and trips WITHOUT analyzing (the pre-check mirrors
 				 * _luaQuotaCharge's boundary, like the find/match/gsub
 				 * path); on success the analysis runs and
-				 * base+analysis is charged once. c1/c2 keep today's
-				 * meaning: the first iteration charges the full term,
-				 * later ones the per-start term. */
+				 * base+analysis+scanCharge is charged once — FIX6: the
+				 * SCAN charge (extraScans*nEff/2, pre-checked inside
+				 * the analyzer) is paid at creation too, where the
+				 * scans actually ran, so a creation loop over a
+				 * many-shape subject pays per creation rather than
+				 * deferring to a first iteration that may never come.
+				 * c1/c2 keep their meaning with the FIX6 amendment: c1
+				 * (the full term, literal scan included) is charged by
+				 * the first iteration of EVERY invocation (the state
+				 * table's "k" serial — see _luaQuotaGmatchIter), later
+				 * iterations of the same invocation pay c2. */
 				uint64_t analysis = _luaQAnalysisCharge(lp);
 				uint64_t remaining = _luaQuotaRemaining(luaContext);
 				if (base + analysis >= remaining) {
@@ -2741,9 +3057,9 @@ static int _luaQuotaStringGmatch(lua_State* lua) {
 				/* gmatch tries every start position (the starts factor
 				 * is always on) and never strips '^' (a literal item
 				 * there, like lstrlib's match) */
-				_luaQuotaAnalyzePattern(s, ls, p, lp, false, true, remaining, &firstTerm, &iterTerm);
+				_luaQuotaAnalyzePattern(s, ls, p, lp, false, true, remaining, &firstTerm, &iterTerm, &scanCharge);
 				analyzed = true;
-				trip = _luaQuotaPrecharge(lua, luaContext, base + analysis);
+				trip = _luaQuotaPrecharge(lua, luaContext, base + analysis + scanCharge);
 			} else {
 				trip = _luaQuotaPrecharge(lua, luaContext, base);
 			}
@@ -2762,8 +3078,10 @@ static int _luaQuotaStringGmatch(lua_State* lua) {
 				 * access never allocates). "z" marks terms that were not
 				 * computed because no limit was armed at creation; the
 				 * first iteration under an armed limit analyzes lazily
-				 * (see _luaQuotaGmatchIter). */
-				lua_createtable(lua, 0, 5);
+				 * (see _luaQuotaGmatchIter). "k" is the FIX6 invocation
+				 * serial in which c1 was last paid (0 = never — the
+				 * first iteration of every invocation pays c1). */
+				lua_createtable(lua, 0, 6);
 				lua_pushboolean(lua, true);
 				lua_setfield(lua, -2, "f"); /* first iteration pending */
 				lua_pushboolean(lua, false);
@@ -2774,6 +3092,8 @@ static int _luaQuotaStringGmatch(lua_State* lua) {
 				lua_setfield(lua, -2, "c1");
 				lua_pushinteger(lua, (lua_Integer) (4 + iterTerm));
 				lua_setfield(lua, -2, "c2");
+				lua_pushinteger(lua, 0);
+				lua_setfield(lua, -2, "k");
 				lua_pushlightuserdata(lua, luaContext);
 				lua_pushvalue(lua, -3); /* the original iterator */
 				lua_pushvalue(lua, -3); /* the state table */
@@ -2829,7 +3149,14 @@ static int _luaQuotaStringGsub(lua_State* lua) {
  * the widest parsed width/precision (a huge width like '%100000000d'
  * is rejected up front; Lua itself caps real widths at two digits, but
  * the charge keeps the conservative stance — some never-accepted specs
- * are rejected before the original can raise its own error). */
+ * are rejected before the original can raise its own error). FIX6:
+ * when the format contains a valid %q conversion, string arguments
+ * are charged at /2 instead of /16 — %q walks every argument byte and
+ * can more than double it (quotes, backslashes, control bytes become
+ * multi-byte escapes; the result buffer is allocator-charged on top),
+ * and the /16 charge let format("%q", a 1 MB escape-heavy string) run
+ * ~2-3 MB of work at ~65k units. Every string argument is charged
+ * at /2 (not only the %q one — conservative). Other specs unchanged. */
 static int _luaQuotaStringFormat(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
 	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
@@ -2843,6 +3170,7 @@ static int _luaQuotaStringFormat(lua_State* lua) {
 		if (luaContext->instructionLimit) {
 			uint64_t maxSpec = 0;
 			uint64_t strArgs = 0;
+			bool hasQ = false;
 			size_t i = 0;
 			while (i < flen) {
 				if (f[i] != '%') {
@@ -2883,6 +3211,9 @@ static int _luaQuotaStringFormat(lua_State* lua) {
 					if (spec > maxSpec) {
 						maxSpec = spec;
 					}
+					if (f[i] == 'q') {
+						hasQ = true;
+					}
 				}
 				if (i < flen) {
 					++i; /* the conversion char (or a bogus one: the original errors) */
@@ -2898,7 +3229,9 @@ static int _luaQuotaStringFormat(lua_State* lua) {
 				}
 			}
 #endif
-			charge = flen / _LUAQ_WORK_CHARGE_DIVISOR + strArgs / _LUAQ_WORK_CHARGE_DIVISOR + maxSpec / _LUAQ_WORK_CHARGE_DIVISOR + 1;
+			charge = flen / _LUAQ_WORK_CHARGE_DIVISOR
+				+ strArgs / (hasQ ? 2 : _LUAQ_WORK_CHARGE_DIVISOR)
+				+ maxSpec / _LUAQ_WORK_CHARGE_DIVISOR + 1;
 		}
 		trip = _luaQuotaPrecharge(lua, luaContext, charge);
 		if (trip) {
@@ -3036,9 +3369,22 @@ static int _luaQuotaStringPacksize(lua_State* lua) {
 
 /* table.sort: n*ceil(log2(n+1)) comparisons plus the memcmp-prefix
  * term (comparisons of default string elements compare byte by byte
- * through common prefixes — sample elements 1, n/2, n for a
- * representative length, clamped to 256). A comparator function runs
- * as VM work on top (hook-counted), so it gets the same charge. */
+ * through common prefixes — FIX6: for a real table the length is the
+ * max over ALL elements, walking rawgeti/rawlen with an early stop
+ * once the 256 clamp is reached; the old 3-element sample (1, n/2, n)
+ * was evadable by putting short strings exactly at the sampled
+ * indices and long common-prefix strings elsewhere, running the full
+ * n*log2(n) x 256-byte memcmp work at a cmps-only charge. The walk is
+ * O(n) C work, bounded so it cannot itself become the bypass: it is
+ * skipped when the cmps charge alone already exhausts the remaining
+ * budget (a sparse table with a huge rawlen border trips on cmps
+ * without walking), skipped while unlimited (count-only), and capped
+ * at 4M elements — beyond that the 256 clamp is assumed (cmps alone
+ * is >88M there, past every default budget). Userdata-with-__len
+ * tables (mGBA adapter objects) keep
+ * the previous behavior — lua_rawgeti cannot see their elements, so
+ * no length term is added there. A comparator function runs as VM
+ * work on top (hook-counted), so it gets the same charge. */
 static int _luaQuotaTableSort(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
 	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
@@ -3054,29 +3400,38 @@ static int _luaQuotaTableSort(lua_State* lua) {
 		if (n >= 2) {
 			int lg = 0;
 			uint64_t cmps;
-			size_t sampled = 0;
-			int k;
+			size_t maxLen = 0;
 			while (lg < 63 && (1ULL << lg) < (uint64_t) n + 1) {
 				++lg; /* ceil(log2(n+1)) */
 			}
 			cmps = (uint64_t) n * (uint64_t) lg;
-			if (lua_istable(lua, 1)) {
-				const lua_Integer idx[3] = { 1, (lua_Integer) (n / 2), (lua_Integer) n };
-				for (k = 0; k < 3; ++k) {
-					lua_rawgeti(lua, 1, idx[k]);
+			if (lua_istable(lua, 1) && luaContext->instructionLimit
+			    && cmps < _luaQuotaRemaining(luaContext)) {
+				/* FIX6: walk ALL elements' lengths (early-stop at the
+				 * 256 clamp, walk capped at 4M elements with the clamp
+				 * assumed beyond — see the block comment) — the
+				 * 3-element sample was evadable with short strings at
+				 * exactly indices 1, n/2, n */
+				lua_Integer walk;
+				lua_Integer walkCap = n > 4194304 ? 4194304 : (lua_Integer) n;
+				for (walk = 1; walk <= walkCap && maxLen < 256; ++walk) {
+					lua_rawgeti(lua, 1, walk);
 					if (lua_type(lua, -1) == LUA_TSTRING) {
 						size_t l = (size_t) lua_rawlen(lua, -1);
-						if (l > sampled) {
-							sampled = l;
+						if (l > maxLen) {
+							maxLen = l;
 						}
 					}
 					lua_pop(lua, 1);
 				}
+				if ((size_t) walkCap < n && maxLen < 256) {
+					maxLen = 256; /* unwalked tail: assume the clamp */
+				}
 			}
-			if (sampled > 256) {
-				sampled = 256;
+			if (maxLen > 256) {
+				maxLen = 256;
 			}
-			charge = cmps + cmps * sampled / _LUAQ_WORK_CHARGE_DIVISOR + 1;
+			charge = cmps + cmps * maxLen / _LUAQ_WORK_CHARGE_DIVISOR + 1;
 		}
 #else
 		/* Lua 5.1/5.2 have no lua_rawlen: delegate with deadline
@@ -4527,6 +4882,13 @@ bool _luaInvoke(struct mScriptEngineContextLua* luaContext, struct mScriptFrame*
 	bool external = luaContext->invokeDepth == 0;
 	if (external) {
 		luaContext->instructionCount = 0;
+		/* FIX6: the invocation serial — gmatch iterator state tables
+		 * remember the serial in which they last paid the full
+		 * first-iteration charge, so an iteration that is the first of
+		 * its INVOCATION pays it again (a new external entry means a
+		 * fresh budget; a match-then-failing-tail gmatch must not run
+		 * its full scan estimate only once ever). */
+		++luaContext->invocationSerial;
 		/* FIX3b: pre-arm the wrapper-checkpoint throttle so the FIRST
 		 * _luaQuotaTimeTrip of this invocation reads the clock (the
 		 * instruction anchor is the just-reset counter); later reads

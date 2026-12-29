@@ -197,13 +197,33 @@ Every Lua engine context in this fork is bounded (engine side:
     4000 makes ~`binomial(4002,2)` = 8M attempts (~45 ms native), so the
     default 5M budget rejects `R > ~3162` before delegating; the
     12-star probe (`R=48`) is astronomically over. Runs without a failing
-    suffix are linear (`R/16`); patterns with no quantified items are
-    charged the literal-scan shape (`F × #pattern/16`, `F` = subject
-    bytes matching the first item — **since FIX5 the width is the FULL
-    pattern, no `min(#pattern,64)` cap**: the literal matcher compares
-    up to the whole pattern at every candidate start, and the capped
+    suffix are linear (`R/16`); **since FIX6 EVERY unanchored pattern is
+    additionally charged the literal-scan shape** `F × #pattern/4` —
+    the old model gated it on "no quantified items", which a can-empty
+    quantifier prefix escaped (`"b*" .. rep("a",5000) .. "b"` over
+    `rep("a",100000)` closed only its tiny `b*` segment — runSum 0
+    over an all-`a` subject, a 3-unit term — while every start
+    recursively compared ~5000 literal items: 2.85 s per frame, 11.4 s
+    at load, measured). The divisor 4 (vs the plain-find 16 below)
+    reflects the recursive matcher being ~9x slower per compare than
+    lmemfind (5e8 item steps = 2.85 s; `/4` charges 125M for the probe
+    shape — containing the 5M frame budget AND the 50M load budget of
+    a single load call; `/16` = 31M would pass the load budget and
+    burn). `F` = subject bytes in the charset of the **gate item** —
+    the first MANDATORY CHAR item (quant 0 or `+`) after skipping
+    leading captures, `%f` frontiers and can-empty quantified CHAR
+    items (`* - ?`, which match empty and so do not gate candidate
+    starts); a leading blocker (`%b`, a backreference, `$`) or no gate
+    item at all means every start is a candidate and `F` = the whole
+    effective subject (no scan). The candidate count stops at
+    `fcap = remaining*4/#pattern + 1` (saturation-safe arithmetic, the
+    same shape as the plain-find guard at /16). Since FIX5 the width
+    is the FULL pattern, no `min(#pattern,64)` cap (the literal
+    matcher compares up to the whole pattern at
+    every candidate start, and the capped
     charge let a 10001-byte needle-shaped pattern over a homogeneous
     100000-byte subject run 344–372 ms per call at zero charge);
+    anchored patterns keep the `#pattern/16` single-attempt floor;
     `%b` items get their own term (`binomial(Rb+Eb, Eb)` over the
     longest run of open/close bytes — unanchored `%b()` on `'(((…'` is
     O(n²)). Plain find (`find` with `plain=true`) charges
@@ -212,11 +232,13 @@ Every Lua engine context in this fork is bounded (engine side:
     no pattern-length cap, and the candidate count saturates instead of
     overflowing when `#needle` alone exceeds 16× the remaining budget;
     the scan stops once past the budget). **Since FIX5 every analysis
-    path also charges `#pattern × 64` for the estimator's own CPU**
+    path also charges `#pattern × 128` for the estimator's own CPU**
     (parse plus the O(items × 256) segment scan — a 30-byte pattern pays
-    1920, noise; a pattern at the 16384-byte cap pays 1,048,576, ~1/5
-    of the default frame budget, because before FIX5 that pattern's
-    estimator alone cost ~31 ms per call while being charged ~`#p/16`),
+    3840, noise; a pattern at the 16384-byte cap pays 2,097,152, ~42%
+    of the default frame budget, cutting a loop of such finds at ~2
+    calls per frame; FIX6 raised the per-byte charge from 64 because
+    the 16384-byte charset cap patterns measured the estimator at
+    67 / 60 ms per call — see the scan-cost fixes below),
     and the charge is **pre-checked before the analysis runs** on every
     analysis path — the find/match/gsub pre-charge and gmatch creation
     (charged at creation, not deferred to the first iteration, so
@@ -224,17 +246,53 @@ Every Lua engine context in this fork is bounded (engine side:
     when the budget cannot pay for the estimator, never burning its
     CPU; the lazy first-armed-iteration of iterators created while no
     limit was armed pre-charges the analysis the same way (a trip there
-    leaves the iterator armed for a retry that re-checks). The segment
+    leaves the iterator armed for a retry that re-checks). **Since FIX6
+    the estimator's SUBJECT scans are charged and pre-checked too**:
+    one analysis runs at most ~18 of them (distinct-shape run sums,
+    candidate linear/suffix scans, the `%b` run scan, the literal gate
+    count), and each full scan measured ~0.38 budget units per
+    byte-check (64M checks = 246 ms) — the charge is
+    `extraScans × #subject / 2` (the scans beyond the one the base
+    `#subject/16` already covers), **pre-checked inside the analyzer:
+    a budget that cannot pay for the scans gets saturated terms and NO
+    subject scan runs at all**, and it is paid where the analysis ran
+    (find/match/gsub fold it into their pre-charge; gmatch creation
+    pays it at creation — creating iterators in a loop over a
+    many-shape 1 MiB subject pays per creation, ~4.2M units for the
+    8-shape probe; the lazy path folds it into the stored first
+    charge). Saturated branches that run no scans surface no scan
+    charge. The segment
     scan's bitmap work is generation-tracked since FIX5 — an all-ones
     charset item (`.`-shaped) performs no 32-byte AND, and a peak
     snapshot is copied only when the intersection actually changed —
+    and since FIX6 the AND itself is **64-bit-word-wise with a fused
+    superset skip** (a word whose current value has no bits outside the
+    item is already the AND result; repeated complement-set or class
+    items whose intersection equals the item do no AND work at all)
+    and **`%class` bitsets are cached per parse** (the 11 class letters
+    computed at most once per parse, memcpy after — `rep("%a*")`
+    patterns used to loop 256 ctype tests per item) —
     with unchanged semantics (same instances, peaks and terms for every
-    pattern; the a–w proof rows are the regression net). Patterns
-    longer than 16384 bytes are rejected with a quota error while a
-    limit is armed (documented cap). `gmatch` charges the base plus the
-    analysis charge at creation and wraps the returned iterator in a
-    closure: the first call charges `4 +` the full term (it scans from
-    the start), later calls `4 +` the per-start term, and after the
+    pattern; the a–x proof rows are the regression net). Patterns
+    longer than 16384 bytes, and **since FIX6 pattern subjects
+    (the effective subject of find/match/gsub, the whole subject of
+    gmatch creation, the subject of a lazy gmatch iteration) longer
+    than 1 MiB**, are rejected with a quota error while a
+    limit is armed (documented caps; plain find is exempt from the
+    subject cap — lmemfind plus its F charge — and an init offset that
+    brings the effective subject under the cap passes). `gmatch`
+    charges the base plus the
+    analysis charge and the scan charge at creation and wraps the
+    returned iterator in a closure: **since FIX6 the full first-charge
+    (`4 +` the full term, the literal term included) applies to the
+    first iteration of EVERY external invocation** — the state table
+    remembers the invocation serial in which it was last paid, and a
+    new external entry means a fresh budget, so a match-then-failing
+    tail iterator re-pays it and trips up front in every later frame
+    (a one-match-per-frame gmatch over a candidate-rich subject pays
+    the full scan estimate every frame, conservative by design) —
+    later iterations of the same invocation pay `4 +` the per-start
+    term, and after the
     iterator's first empty return only a token charge remains.
     Iterators created while no limit is armed defer their analysis to
     their first iteration under an armed limit (the wrapper reads the
@@ -245,24 +303,44 @@ Every Lua engine context in this fork is bounded (engine side:
     quantifier pattern over a long homogeneous run with a failing
     suffix (the per-instance factors keep repeated-segment patterns
     cheap on short runs — the proof's v6 fixture family — but long-run
-    subjects still trip), and since FIX5 also a **long needle/pattern
+    subjects still trip), since FIX5 a **long needle/pattern
     that would actually match over a subject with many first-byte
     candidates** (`F × #needle/16` can exceed the budget even though
     the one true match would compare cleanly — the proof's w8 fixture
-    family keeps the passing side of that line exact). Plain find,
+    family keeps the passing side of that line exact, though the same
+    5000-byte needle that passes a LOAD at `5000×5000/4` = 6.25M is
+    rejectable in a 5M frame since FIX6), and since FIX6 also a
+    **long literal run behind a can-empty quantifier prefix**
+    (`F × #pattern/4` is the bound), a **pattern call over a >1 MiB
+    subject**, and a **one-match-per-frame gmatch over a
+    candidate-rich subject** (the full first charge re-applies per
+    invocation). Plain find,
     anchored patterns and short runs are the cheap paths.
   - `string.format`: `(format + string arguments)/16 +` the widest parsed
-    width/precision `/16` (a huge width like `'%100000000d'` is rejected
-    up front; Lua itself caps real widths at two digits, so some specs the
+    width/precision `/16` — **since FIX6 string arguments are charged at
+    /2 instead of /16 when the format contains a valid `%q` conversion**
+    (`%q` walks every argument byte and can more than double it —
+    quotes, backslashes and control bytes become multi-byte escapes,
+    and `format("%q", rep("\1a",500000))` ran ~2-3 MB of work at ~65k
+    units under the /16 charge; `%%q` false positives charge the same
+    conservative /2); a huge width like `'%100000000d'` is rejected
+    up front (Lua itself caps real widths at two digits, so some specs the
     original would reject as invalid conversions are rejected by the
     charge first); `string.byte`: range/4; `string.pack`:
     format + string-argument bytes/16; `string.unpack`:
     (format + subject)/16; `string.packsize`: format/16.
   - `table.sort`: `n×ceil(log2(n+1))` comparisons plus
-    `n×ceil(log2(n+1))×min(sampledLength,256)/16` (default string
-    comparisons memcmp through common prefixes; elements 1, `n/2`, `n`
-    are sampled; a comparator function's own VM work is hook-counted on
-    top); `table.move`: element count; `table.insert`/`table.remove`:
+    `n×ceil(log2(n+1))×min(maxLen,256)/16` where **since FIX6 maxLen is
+    the maximum string length over ALL elements of a real table** (the
+    walk rawgeti/rawlen's every element with an early stop at the 256
+    clamp, O(n) C work bounded by the comparisons charge it feeds; the
+    old 3-element sample at indices 1, `n/2`, `n` was evadable by
+    putting short strings exactly there and long common-prefix strings
+    elsewhere, running the full memcmp work at a comparisons-only
+    charge; userdata-with-`__len` tables keep the previous behavior —
+    no length term, `lua_rawgeti` cannot see adapter elements); a
+    comparator function's own VM work is hook-counted on
+    top; `table.move`: element count; `table.insert`/`table.remove`:
     shifted-element count; `table.unpack`: range/2; `table.concat`:
     element count (the allocator already charges its result buffer).
   - `utf8.len`/`codepoint`/`offset`: subject/16 (the utf8 table may be
@@ -476,7 +554,7 @@ After building, from the repository root:
 
 ```sh
 node mgba-splitscreen/web/proof/proof-node.mjs          # wave-2 regression
-node mgba-splitscreen/web/proof/quota-proof-node.mjs    # wave-3 quota proof (a-w)
+node mgba-splitscreen/web/proof/quota-proof-node.mjs    # wave-3 quota proof (a-x)
 ```
 
 Browser (Chromium headless via Playwright; reuse `proof-browser.mjs` with
@@ -690,9 +768,15 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
     after;
   - **w4** `gmatch` on the w2 shape: the iterator's first call per
     frame carries the full term and is rejected every frame; and the
-    lazy variant (iterator created while the quota is 0 via the
-    scenario-o mechanics, default re-enabled before any frame) is
-    contained at its first ARMED iteration — the lazy path pre-charges
+    lazy variant (iterator created while the quota is 0 — **FIX6 fixed
+    the mechanics: the old restartWith loaded the whole script at the
+    DEFAULT quota first and only then disabled it, so the iterator was
+    analyzed at creation and the lazy path never ran; now the restart
+    loads only the host placeholder, the quota is disabled BEFORE the
+    iterator-creating script loads, and the default is re-enabled
+    before any frame**, the same ordering scenario o uses for its
+    coroutine) is contained at its first ARMED iteration — the lazy
+    path pre-charges
     the analysis, analyzes, and the first-iteration term then rejects;
     a trip leaves the iterator armed for a retry that re-checks;
   - **w5** quantifier/class/set variants rotating per frame over
@@ -708,14 +792,17 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
     per call uncontained on this machine);
   - **w7** the pattern-cap / estimator-cost shape, `rep(".*",8192)`
     over `"abc"`: (i) one find per frame must SUCCEED with the exact
-    result 1..3 (charge = base + the 1,048,576-unit analysis charge +
-    a linear term of 0 < 5M), zero quota errors, and be fast — the
+    result 1..3 (charge = base + the 2,097,152-unit analysis charge
+    (plen×128 since FIX6) + the no-gate literal term
+    `3×16384/4` = 12,288 + a linear term of 0 < 5M), zero quota
+    errors, and be fast — the
     generation-tracked bitmap scan (all-ones items skip the AND,
     unchanged intersections skip the snapshot copy) cut the estimator
     from ~31.2 ms/frame to ~6.5 ms/frame on this machine; (ii) a
     capped loop of finds in one frame is cut mid-way by the quota
     error every frame — the analysis charge exhausts the 5M budget in
-    ~5 calls (4 complete + the pre-check trip that never analyzes);
+    ~2 calls (2 complete + the pre-check trip that never analyzes,
+    since FIX6 raised the charge to plen×128);
   - **w8** fidelity on both sides of every new charge, fresh context,
     zero errors: leading-frontier word patterns (`%f[%a]%a+` over
     `"  hello world"` find 3..7 / match `"hello"` / gmatch
@@ -725,11 +812,83 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
     ~`binomial(R+2,2)` and passes on ordinary words; a frontier gsub
     word shape (`%f[%w]%w` → `string.upper`, `"Hello World"`, 2) is
     exact; the literal side — a 5000-byte needle that matches over a
-    5000-byte subject (charge `5000×5000/16` = 1.56M < 5M, plain AND
-    pattern find, exact 1..5000) and a long failing needle over zero
+    5000-byte subject (plain find `5000×5000/16` = 1.56M, pattern find
+    `5000×5000/4` = 6.25M — both < the 50M LOAD budget and exact
+    1..5000 since FIX6 charges the pattern side at /4; the same
+    pattern call is now legitimately rejectable in a 5M FRAME) and a
+    long failing needle over zero
     first-byte candidates (exact nil, plain AND pattern) — 11
     exact-result checks, zero errors, zero quota errors (scenario s's
     94/94 and v6's 9/9 also re-pass on the same build).
+- **x. literal+quantifier, subject cap, scan charge, estimator cost
+  (FIX6)** — the re-review findings of the FIX5 re-review, all at the
+  DEFAULT quota, host frames advancing. Before FIX6 (the
+  coordinator's re-review measurements): a long literal behind a
+  can-empty quantifier prefix (`"b*"..rep("a",5000).."b"` over
+  `rep("a",100000)`) escaped the qmax==0-gated literal scan at a
+  3-unit term and ran **2.85 s per frame / 11.4 s at load**; 8
+  distinct dangerous shapes over an unanchored `z`^8M subject cost
+  the estimator **246 ms of subject scans per call**; the charset cap
+  patterns (`rep("[^a]*",3276).."[^a]"`, `rep("%a*",…)`) looped at
+  **67 / 60 ms per frame** (the 32-byte AND per byte per item and the
+  256-ctype class build per `%class` item outran the plen×64 charge);
+  the sort sample was evadable and `%q` walked megabytes at /16:
+  - **x1** the literal+quantifier frame: `big = a`^100000, `pat =
+    "b*"..a`^5000..`"b"` built at load, rotating
+    find/match/gsub/gmatch-first per frame — every call rejected up
+    front (literal charge `100000×5003/4` = 125,075,000 > 5M), one
+    quota error per frame;
+  - **x2** the load-time variant: the top-level find of the x1 shape
+    fails the load contained (`-4`, quota-instructions, fast — 125M >
+    the 50M load budget; was 11.4 s), and a good load succeeds right
+    after;
+  - **x3** the gmatch match-then-failing-tail shape: the iterator is
+    created and its first iteration taken AT LOAD (exact match
+    1..5001; the full first charge `4 + 35000×5003/4` = 43.8M fits
+    the 50M load budget — the fixture tail is sized to 30000 a's
+    because the re-review's a^100000 tail would make the charge 131M
+    and fail the load itself), and the frame callback's `it()` — the
+    first iteration of a NEW invocation — re-pays the full charge
+    through the FIX6 invocation-serial amortization and trips up
+    front, one quota error per frame; plus the lazy-true variant
+    (quota 0 before creation, the FIXED mechanics) contained at its
+    first armed iteration 20/20;
+  - **x4** the subject cap and the scan charge: 8 distinct dangerous
+    shapes `(a*a*c)(b*b*d)…(o*o*p)` over `z`^8000000 — every
+    find/match/gsub/gmatch-creation rejected by the 1 MiB cap BEFORE
+    any analysis (was 246 ms of estimator scans per call); the same
+    pattern over `z`^1048576 (exactly the cap, allowed): a find loop
+    is cut after ~1 scan-paying call per frame (scan charge
+    `8 extra scans × 1 MiB / 2` = 4.19M; the second call's scan
+    pre-check saturates and no scan runs at all), and a gmatch
+    creation loop pays the scan charge at the first creation and is
+    bounded every frame;
+  - **x5** the charset cap patterns — `rep("[^a]*",3276).."[^a]"`
+    (16384 B) over `"aaa"` (exact nil) and `rep("%a*",5461)`
+    (16383 B — `"%a*"` is 3 bytes per item, so the re-review's stated
+    8192 items would be 24576 B, over the pattern cap and correctly
+    rejected by it) over `"123"` (exact empty match 1..0): one find
+    per frame exact with zero errors and ~4.3 ms/frame (the
+    word-wise AND with the superset skip and the per-parse class
+    cache; was 67 ms/frame), and a loop of up to 8 finds cut at ~2
+    calls per frame;
+  - **x6** the sort sample evasion (short strings at exactly the old
+    sample indices 1, 2, n/2, n, 256-byte common-prefix strings
+    elsewhere — the all-elements maxLen walk cuts a sort loop every
+    frame) and the `%q` walk (`format("%q", rep("\1a",500000))` in a
+    loop, contained by the /2 string-arg charge);
+  - **x7** FIX6 fidelity, fresh context, zero errors: small
+    `b*`+needle find/match/gsub/gmatch; the anchored
+    `^b*..a`^5000..`"b"` needle over its exact match; the 8-shape
+    pattern exact on a small matching subject (captures and all);
+    complement-set and class shapes exact on words; a sort of
+    long common-prefix strings in exact order; `%q` exact with
+    control-byte escapes; a `gmatch %a+` walk over ~128 KiB with the
+    exact 32768 match count (the per-invocation amortization keeps it
+    cheap); and a pattern find over an 800002-byte subject (just
+    under the 1 MiB cap, charge ~450k) — 18 exact-result checks, zero
+    errors, zero quota errors (s's 94/94, v6's 9/9 and w8's 11/11
+    also re-pass on the same build).
 
 The wave-2 proof (`proof.mjs` family) continues to run unchanged as a
 regression gate.
@@ -1221,6 +1380,97 @@ endpoints (e.g. `%f[%z]` over a subject whose only NUL is at the very
 end) is still charged the full partition term — conservative, like
 every other failing-suffix closer.
 
+## FIX6 measured gate run (2026-12-29, same machine/toolchain: nobara-pc, emcc 7.0.5, node v25.4.0)
+
+This round covers the FIX6 re-review work: the literal scan is charged
+independently of the quantifier shape at `F × #pattern / 4` over the
+GATE item (the first mandatory CHAR item after skipping leading
+captures/frontiers/can-empty quantified items; a leading blocker or no
+gate leaves `F` = the whole effective subject; plain find keeps
+`F × #needle/16`, anchored patterns keep the `#pattern/16` floor), a
+gmatch iterator's full first charge now applies once per external
+INVOCATION (a serial in the engine context; the state table remembers
+when it was last paid), pattern subjects are hard-capped at 1 MiB
+(plain find exempt, init-offset nEff respected), every subject scan the
+estimator runs is charged `extraScans × #subject / 2` and PRE-CHECKED
+inside the analyzer (a budget that cannot pay runs none at all; gmatch
+creation pays it per creation), the analysis charge rose to
+`#pattern × 128`, the bitmap AND became 64-bit-word-wise with a fused
+superset skip, `%class` bitsets are cached per parse, `table.sort`
+charges the max string length over ALL elements (userdata-with-`__len`
+unchanged), and `string.format` charges string args at /2 when the
+format has a valid `%q` conversion. The w4 lazy-gmatch and scenario-o
+proof mechanics were also fixed: the lazy iterator is now genuinely
+created while the quota is disabled (placeholder restart →
+`SetQuota(0)` → the iterator script load → re-enable), not analyzed at
+creation under the default quota. Implemented by the opencode agent
+(glm-5.3); the coordinator audited the full diff (correcting the
+class-cache bitmap to OR-accumulate set elements — `[a%d]` must keep
+both — and bounding the sort length walk against sparse huge-border
+tables), rebuilt, and re-measured the table below.
+
+**Why (the coordinator's re-review numbers, re-verified shapes)**:
+`"b*" .. rep("a",5000) .. "b"` over `rep("a",100000)` closed only its
+tiny `b*` segment (runSum 0 over an all-`a` subject) while every start
+recursively compared ~5000 literal items — **2.85 s per frame, 11.4 s
+at load**, at a 3-unit term; 8 distinct dangerous shapes over an
+unanchored `z`^8M subject made the estimator's 9 subject scans cost
+**246 ms per call**; the 16384-byte charset cap patterns measured
+**67 / 60 ms per call** while `plen×64` charged 1,048,576; a sort with
+short strings at exactly the sampled indices 1, `n/2`, `n` evaded the
+length term; and `format("%q", …)` walked escape-heavy megabytes at
+`/16`.
+
+**Build**: `bash mgba-splitscreen/web/build.sh` exit 0. Artifact sizes
+vs the FIX5 gate: wasm **1,211,782 B** (+840 B over 1,210,942), js
+73,316 B, `libmgba.a` 1,883,496 B, `liblua.a` 327,062 B.
+
+**Node quota proof** (`quota-proof-node.mjs`, scenarios a–x, 2 runs,
+both exit 0; run 1 / run 2, ~11 s per run):
+
+| Scenario | Measured |
+| --- | --- |
+| x1 | literal+quantifier frame, rotate find/match/gsub/gmatch-first of `b*..a^5000..b` over `a^100000`: **20 quota errors / 20 frames**, host 20/20, **2.89 / 2.88 ms per frame** — the literal charge `100000×5003/4` = 125,075,000 rejects before the matcher runs (was **2.85 s per frame**) |
+| x2 | top-level find of the x1 shape: **`-4` in 3.75 / 3.73 ms**, quota-instructions, marker, good load right after (`x2_ok = 5`) — 125M > the 50M load budget (was **11.4 s**) |
+| x3 | gmatch tail: iterator created + first iteration AT LOAD — **exact match 1..5001** (`x3_len = 5001`, charge `4 + 35000×5003/4` = 43.8M fits the load budget); the frame callback's `it()` re-pays c1 through the invocation serial and trips up front **20/20**, **0.386 / 0.383 ms per frame**. Fixture adjusted (and said so): the mandated `a^100000` tail would make c1 = 131M > the 50M load budget and fail the load itself, so the tail is 30000. Lazy-true variant (quota 0 before creation, the fixed mechanics): **20/20 contained**, **0.509 / 0.533 ms per frame** |
+| x4 | 8-shape pattern over `z^8000000`: **20 quota errors / 20 frames**, **0.389 / 0.385 ms per frame** — rejected by the 1 MiB subject cap BEFORE any analysis (was 246 ms of estimator scans per call). Under-cap (`z^1048576`): a find loop is cut after **1 loop per frame** (the first call pays 4.27M incl. the 4.19M scan charge; the second's scan pre-check saturates and no scan runs), **40.7 / 39.3 ms per frame**; a gmatch creation loop: **11 creations per frame** (the first pays the scan charge, the rest pay base+analysis with saturated terms until the pre-check trips), **14.7 / 14.8 ms per frame** |
+| x5 | charset cap patterns: `rep("[^a]*",3276).."[^a]"` over `"aaa"` (exact nil) and `rep("%a*",5461)` over `"123"` (exact empty 1..0), one find per frame — **exact, 0 quota errors, 0 errors**, **4.44 / 3.54 ms per frame** (was 67 / 60 ms per call pre-FIX6; the word-wise AND + superset skip + class cache). patB fixture adjusted: `"%a*"` is 3 bytes per item, so the stated 8192 items = 24576 B is OVER the 16384 pattern cap (correctly rejected by it); 5461 items = 16383 B sits at the cap like patA. Loop of 8 finds: **20/20 quota errors**, exactly **2 loops per frame** (2×~2.1M < 5M, the 3rd trips the base+analysis pre-check), **7.28 / 6.75 ms per frame** |
+| x6 | sort sample evasion (short at 1/2/2500/5000, 256-byte common-prefix elsewhere): **20/20 quota errors**, host 20/20, **37.5 / 36.1 ms per frame** (4 sorts + trip; the all-elements walk early-stops at the 256 clamp). `%q` loop `format("%q", rep("\1a",500000))`: **20/20 quota errors**, **60.1 / 60.4 ms per frame** (~9 escapes per frame at the /2 charge + allocator, deadline-clamped) |
+| x7 | FIX6 fidelity, fresh context: **21/21 exact-result checks** (small `b*`+needle find/match/gsub/gmatch, anchored `^b*..a^5000..b` over its exact match, the 8-shape pattern exact incl. captures, complement-set/class shapes on words, common-prefix sort order, `%q` escapes, `gmatch %a+` 32768/32768 over ~128 KiB, `%d+` at the end of an 800002-byte subject), **0 errors, 0 quota errors** |
+| w7 | pattern at the cap, `rep(".*",8192)` over `"abc"`: (i) one find per frame — **exact 1..3 every frame**, 0 quota errors, **5.48 / 5.47 ms per frame** (the no-gate literal term 3×16384/4 = 12,288 replaces the FIX5 linear-0 term; slightly faster than FIX5's 6.4/6.8 — the word-wise AND); (ii) the capped loop of 8 finds — **20/20 quota errors**, exactly **2 complete calls + 1 pre-check trip per frame** (`w7_loops = 2`: 2×2.11M < 5M, the 3rd's base+analysis = 2,098,177 ≥ the 789,270 remainder), **13.1 / 10.6 ms per frame** |
+| w4 | gmatch frontier 20/20 at 0.395/0.385 ms/frame; the lazy variant now exercises the REAL lazy path (placeholder → SetQuota(0) → script load → re-enable) and stays **20/20 contained at 0.385 / 0.377 ms per frame** — same assertions as FIX5, now actually z-armed |
+| w1–w3, w5, w6 | unchanged shape: w1 0.402/0.387, w2 0.394/0.382 (21/21), w3 `-4` in 0.61/0.49 ms, w5 0.394/0.387, w6 4.13/4.06 ms/frame (the pattern variants now pay the /4 literal — same trip, same time) |
+| s, v6, w8 | **94/94**, **9/9**, **11/11** — 0 errors, 0 quota errors, unchanged |
+| q, r | unchanged shape: q 0.429/0.426 ms/frame 20/20 |
+| u1–u5 | unchanged: u1 `instr_last` **18,862,146** (identical both runs and to the FIX3/FIX3b/FIX4/FIX5 gates), load 127.6 / 126.0 ms; u5 5/5 frames complete, 0 quota errors, **31.7 / 32.2 ms per frame**, `instr_last` 1,181,072 |
+| o | SetQuota(0) coroutine reactivation unchanged (ordering now explicitly the placeholder mechanics the w4 lazy variant shares) |
+
+**Socket proof** (`socket-node.mjs`, NOT modified): PASS, exit 0 —
+`{"sandbox_ok":1,"surface_ok":1,"gc_skipped":0,"host_live":0}`.
+
+**Wave-2 regression** (`proof-node.mjs`): counter 0→**601** / 600
+frames, `sandbox_ok=1`, `libs_ok=1`, baseline 234.9 ms / callback
+0.385 ms per frame — the gate search, the serial and the word-wise AND
+add nothing measurable to the per-frame path.
+
+**Honest scope notes**: (1) the conservative worst case is wider — see
+the residual list's four new FIX6 entries (long literal behind a
+can-empty prefix at `/4`, >1 MiB pattern subjects, one-match-per-frame
+gmatch re-paying the full charge, cap-pattern loops cut at ~2/frame).
+(2) The x4 under-cap find loop still pays ~40 ms of REAL estimator
+scans once per frame (9 scans × 1 MiB) before the scan charge catches
+the second call — bounded by the scan charge itself, but a caller with
+a raised quota pays that wall time per call. (3) The x6 `%q` loop
+measures ~60 ms per frame: the instruction charge cuts it at ~9 calls,
+the 50 ms deadline clamps the rest — a >50 ms frame overshoot of the
+documented one-checkpoint kind. (4) Two FIX6 fixtures deviate from the
+task's stated numbers and say so in the proof source: the x3 tail
+(a^100000 → a^30000, else the load itself fails) and the x5 class
+pattern (`rep("%a*",8192)` → `rep("%a*",5461)`, else it is over the
+pattern cap); the measured charges elsewhere confirmed the mandated
+arithmetic exactly (e.g. `%a*`×100 charges 19 + 300×128 + 225 =
+38,644, matching the probe to the unit).
+
 ## Third-party attribution (MIT)
 
 
@@ -1280,7 +1530,20 @@ source comment at the adapted functions.
   w8 pins the passing side: a 5000-byte needle over a 5000-byte subject
   passes at 1.56M < 5M), and a `%f` frontier now charges the full
   partition term of the segment it closes even when the frontier's own
-  set would succeed at many endpoints. Plain find, anchored patterns
+  set would succeed at many endpoints. **Since FIX6 the worst case is
+  wider in four more places**: a long literal run behind a can-empty
+  quantifier prefix is charged `F × #pattern/4` even when the one true
+  match would compare cleanly (the proof's x7 pins the small/anchored
+  passing sides; w8's 5000-byte PATTERN needle passes a load at
+  `5000×5000/4` = 6.25M but the same call is now legitimately
+  rejectable in a 5M frame); a pattern find/match/gsub/gmatch over a
+  subject larger than 1 MiB is rejected outright (a documented Family
+  Mode cap, like the 16384-byte pattern cap — plain find is exempt);
+  a one-match-per-frame gmatch over a candidate-rich subject re-pays
+  the full first-iteration charge (literal term included) in every
+  invocation; and a pattern at the 16384-byte cap pays a 2,097,152-unit
+  analysis charge, cutting loops of such calls at ~2 per frame.
+  Plain find, anchored patterns
   and short runs are the cheap paths; scripts hitting a false rejection
   should restructure the pattern (anchor it, narrow the first item's
   class) or raise the quota. The
