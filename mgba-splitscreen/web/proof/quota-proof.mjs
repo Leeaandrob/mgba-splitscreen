@@ -4,8 +4,13 @@
 // bypass attempts), memory containment, runtime-error survival, deferred-init
 // lifecycle, restart semantics, pcall/coroutine pass-through fidelity, and
 // the heavy-C containment + fidelity of the pre-charging wrapper family
-// (pattern backtracking q, plain find r, wrapper fidelity s, other heavy C t).
-// Synthetic scripts only, no ROM.
+// (pattern backtracking q, plain find r, wrapper fidelity s, other heavy C t),
+// plus the FIX3 load chunk-run budget (u: a big legitimate one-shot load
+// fits the load budget, an abusive top-level loop stays contained, and the
+// per-frame budget is intact afterwards) and the FIX3b throttled wrapper
+// clock checkpoint (u5: the socket E2E's byte-wise verify_bytes frame
+// completes under the default quota instead of timing out on clock-read
+// platform cost). Synthetic scripts only, no ROM.
 //
 // Any failed assertion throws; the runner reports the error and exits nonzero.
 
@@ -24,6 +29,8 @@ const STAT = {
   LAST_ERROR_CODE: 8,
   SUPPRESSED_LOGS: 9,
   AGGREGATE_INSTR_LAST: 10,
+  LOAD_INSTR_LIMIT: 11,
+  LOAD_DEADLINE_MS: 12,
 };
 
 // Mirrors enum mScriptLuaError (include/mgba/internal/script/lua.h).
@@ -1249,7 +1256,237 @@ export async function runQuotaProof(Module, syntheticSource) {
       };
     }
 
-    result.asserts = 'all scenarios a-t passed';
+    // ---- u. load chunk-run budget (FIX3: one-shot load vs recurring frame) ----
+    {
+      // The chunk run of a load is a one-shot, host-initiated external
+      // invocation — the adapter-shaped top-level init path — unlike the
+      // recurring 60 Hz frame callbacks the clamp(limit/100000, 5, 50) ms
+      // deadline was sized for. It now derives its own finite budget from
+      // the configured limit: 10x the instructions (default 50M) and
+      // clamp(limit/10000, 50, 500) ms (default 500 ms), so the socket
+      // proof's legitimate top-level init (4x2000 socket operations,
+      // ~71 ms / ~1.3M instructions — 26% of the 5M budget but past the
+      // 50 ms frame deadline) loads again, while an abusive top-level
+      // loop stays contained. Frames, callbacks, batch aggregates, start
+      // handlers and the memory cap are unchanged.
+      const LOAD_TABLE = 150000;   // entries built at top level (~2.4 MiB Lua
+                                  // array part, well under the 16 MiB cap)
+      const LOAD_ROUNDS = 40;      // read passes; calibrated on this build so
+                                  // the chunk run lands with margin on BOTH
+                                  // sides: ~18.9M instructions and ~128 ms —
+                                  // > 5M and > 50 ms (frame budget exceeded),
+                                  // < 50M and < 500 ms (load budget respected)
+      const bigLoad = (extra) => [
+        'local t = {}',
+        `for i = 1, ${LOAD_TABLE} do t[i] = (i * 3) % 1000003 end`,
+        'local s = 0',
+        `for r = 1, ${LOAD_ROUNDS} do`,
+        `  for i = 1, ${LOAD_TABLE} do s = s + t[i] end`,
+        'end',
+        'u_marker = s % 1000000007', // bounded so get_global_int can read it
+        ...(extra || []),
+      ].join('\n');
+
+      // u1: a big legitimate top-level load passes under the DEFAULT quota.
+      {
+        expect(stat(STAT.INSTR_LIMIT) === FAMILY.INSTR,
+          'scenario u1: stats must keep reporting the CONFIGURED limit',
+          { instrLimit: stat(STAT.INSTR_LIMIT) });
+        expect(stat(STAT.LOAD_INSTR_LIMIT) === 10 * FAMILY.INSTR
+          && stat(STAT.LOAD_DEADLINE_MS) === 500,
+          'scenario u1: selectors 11/12 must expose the derived load budget (50M/500)',
+          { loadInstrLimit: stat(STAT.LOAD_INSTR_LIMIT), loadDeadlineMs: stat(STAT.LOAD_DEADLINE_MS) });
+        const t0 = performance.now();
+        const rc = restart(bigLoad());
+        const loadMs = performance.now() - t0;
+        expect(rc === 0, 'scenario u1: the big legitimate load should succeed', { rc, loadMs });
+        const instrLast = stat(STAT.INSTR_LAST);
+        expect(instrLast > FAMILY.INSTR,
+          'scenario u1: the chunk run must exceed the FRAME instruction budget',
+          { instrLast, frameBudget: FAMILY.INSTR });
+        expect(instrLast < 10 * FAMILY.INSTR,
+          'scenario u1: the chunk run must fit the LOAD instruction budget',
+          { instrLast, loadBudget: 10 * FAMILY.INSTR });
+        expect(loadMs > 50,
+          'scenario u1: the chunk run must run past the old 50 ms frame deadline',
+          { loadMs });
+        expect(loadMs < 500,
+          'scenario u1: the chunk run must fit the 500 ms load deadline',
+          { loadMs });
+        // The restart left a FRESH context: its counters start at zero, so
+        // the healthy big load must show absolute zeros here.
+        const errors = stat(STAT.ERROR_COUNT);
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT);
+        expect(errors === 0 && quotaErrors === 0,
+          'scenario u1: zero (quota) errors under the default quota', { errors, quotaErrors });
+        const marker = readGlobal('u_marker');
+        expect(marker !== INT_MIN,
+          'scenario u1: the chunk must have run to completion (marker set and in int range)', { marker });
+        result.scenarios.u1_load_budget = {
+          tableEntries: LOAD_TABLE, readRounds: LOAD_ROUNDS,
+          instrLast, loadMs, marker, errorCount: errors, quotaErrorCount: quotaErrors,
+          loadInstrLimit: stat(STAT.LOAD_INSTR_LIMIT),
+          loadDeadlineMs: stat(STAT.LOAD_DEADLINE_MS),
+        };
+      }
+
+      // u2: an abusive top-level loop is contained by the load budget.
+      {
+        const t0 = performance.now();
+        const rc = restart('while true do end');
+        const loadMs = performance.now() - t0;
+        expect(rc === -4, 'scenario u2: the top-level spin must fail the load (contained)', { rc, loadMs });
+        expect(loadMs < 2000,
+          'scenario u2: the contained load must stay near the load budget (<= ~500 ms + overshoot)',
+          { loadMs });
+        const code = stat(STAT.LAST_ERROR_CODE);
+        expect(code === ERR.QUOTA_INSTR,
+          'scenario u2: the load failure must classify as quota-instructions', { code });
+        const msg = copyLastError();
+        expect(msg.text.includes('MGS_QUOTA') && msg.text.includes('instruction'),
+          'scenario u2: the message must carry the MGS_QUOTA instruction marker', msg);
+        // The host is alive: a good load works right after the contained one.
+        expect(load('u2_ok = 7') === 0,
+          'scenario u2: a good load must succeed after the contained spin');
+        expect(readGlobal('u2_ok') === 7,
+          'scenario u2: the good load must have actually run', { u2ok: readGlobal('u2_ok') });
+        result.scenarios.u2_load_spin_contained = {
+          loadRc: rc, loadMs, lastErrorCode: code, lastErrorMsg: msg.text,
+          goodLoadAfter: readGlobal('u2_ok'),
+        };
+      }
+
+      // u3: budget=1 — the load entry stays allocation-free and the spin is
+      // cut by the tiny derived budget (10 instructions, 50 ms), no abort.
+      {
+        expect(restart('u3_base = 1') === 0, 'scenario u3: fresh context should load');
+        expect(setQuota(1, FAMILY.MEM) === 0, 'scenario u3: set_quota(1) should succeed');
+        expect(stat(STAT.LOAD_INSTR_LIMIT) === 10 && stat(STAT.LOAD_DEADLINE_MS) === 50,
+          'scenario u3: the derived load budget at limit 1 must be 10 instructions / 50 ms',
+          { loadInstrLimit: stat(STAT.LOAD_INSTR_LIMIT), loadDeadlineMs: stat(STAT.LOAD_DEADLINE_MS) });
+        const t0 = performance.now();
+        const rc = load('while true do end');
+        const loadMs = performance.now() - t0;
+        expect(rc === -4, 'scenario u3: the spin load must fail contained', { rc, loadMs });
+        expect(loadMs < 100,
+          'scenario u3: the first count-hook firing (10k instructions) must trip immediately',
+          { loadMs });
+        expect(stat(STAT.LAST_ERROR_CODE) === ERR.QUOTA_INSTR,
+          'scenario u3: error code should be quota-instructions');
+        // Restore the Family Mode defaults; the host must still work.
+        expect(setQuota(FAMILY.INSTR, FAMILY.MEM) === 0,
+          'scenario u3: restoring the default quota should succeed');
+        expect(load('u3_ok = 3') === 0,
+          'scenario u3: a good load after the restore must succeed (no abort)');
+        expect(readGlobal('u3_ok') === 3, 'scenario u3: the restored load must have run');
+        result.scenarios.u3_load_budget_one = {
+          loadRc: rc, loadMs, loadInstrLimit: 10, loadDeadlineMs: 50,
+          restoredGoodLoad: readGlobal('u3_ok'),
+        };
+      }
+
+      // u4: after a big load, the per-frame budget is intact — the load
+      // budget does not leak into frame callbacks.
+      {
+        const script = bigLoad([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'callbacks:add("frame", function() local i = 0 while true do i = i + 1 end end)',
+        ]);
+        const t0 = performance.now();
+        const rc = restart(script);
+        const loadMs = performance.now() - t0;
+        expect(rc === 0, 'scenario u4: the big load + spin-callback script should load', { rc, loadMs });
+        expect(readGlobal('u_marker') !== INT_MIN,
+          'scenario u4: the big chunk must have completed before the frames run');
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms5 = runFrames(5);
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const hostFrames = readGlobal('host_frames');
+        expect(hostFrames >= 5, 'scenario u4: host frames must keep advancing', { hostFrames });
+        expect(quotaErrors >= 5,
+          'scenario u4: the frame spin must be contained by the FRAME budget every frame',
+          { quotaErrors });
+        expect(ms5 / 5 < 200,
+          'scenario u4: ms/frame must stay far below the 500 ms load deadline (frame containment intact)',
+          { msPerFrame: ms5 / 5 });
+        result.scenarios.u4_frame_intact_after_load = {
+          loadMs, framesRun: 5, ms5, msPerFrame: ms5 / 5,
+          quotaErrors, hostFrames,
+        };
+      }
+
+      // u5 (FIX3b): a frame callback that verifies 64 KiB byte-wise with
+      // data:byte(i) TWICE per byte — the socket E2E host's verify_bytes
+      // shape — completes the frame under the DEFAULT quota. The wrapper
+      // checkpoint used to read the clock twice per call (262k
+      // clock_gettime -> performance.now crossings per frame); the
+      // platform cost alone (~20 ms) pushed this ~0.75M-instruction frame
+      // past the 50 ms deadline, killing the frame mid-verify with a quota
+      // time error (E2E timeout). The throttled checkpoint keeps every
+      // budget unchanged and cuts the reads to ~1k per frame.
+      {
+        const VERIFY_BYTES = 65536; // 64 KiB, the E2E host-side take per frame
+        const U5_FRAMES = 5;
+        // Sum of (j*31+7) mod 256 for j=0..65535: 31 is coprime with 256,
+        // so every 256-byte block covers each residue once -> 256 blocks *
+        // sum(0..255) = 256 * 32640.
+        const U5_EXPECTED_SUM = 8355840;
+        const script = [
+          'local t = {}',
+          `for i = 0, ${VERIFY_BYTES - 1} do t[#t + 1] = string.char((i * 31 + 7) % 256) end`,
+          'local data = table.concat(t)',
+          'u5_ok = 1',
+          'callbacks:add("frame", function()',
+          '  local sum = 0',
+          '  for i = 1, #data do',
+          '    local want = ((i - 1) * 31 + 7) % 256',
+          '    if data:byte(i) ~= want then u5_ok = 0 end',
+          '    sum = (sum + data:byte(i)) % 2147483648',
+          '  end',
+          '  u5_sum = sum',
+          '  u5_done = (u5_done or 0) + 1',
+          'end)',
+        ].join('\n');
+        const t0 = performance.now();
+        const rc = restart(script);
+        const loadMs = performance.now() - t0;
+        expect(rc === 0, 'scenario u5: the verify-bytes script should load', { rc, loadMs });
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        const msF = runFrames(U5_FRAMES);
+        const instrLast = stat(STAT.INSTR_LAST);
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const errors = stat(STAT.ERROR_COUNT) - errBefore;
+        const done = readGlobal('u5_done');
+        const ok = readGlobal('u5_ok');
+        const sum = readGlobal('u5_sum');
+        expect(done === U5_FRAMES,
+          'scenario u5: every frame must COMPLETE the full 64 KiB byte-wise verify (was a mid-frame quota timeout before FIX3b)',
+          { done, frames: U5_FRAMES });
+        expect(quotaErrors === 0 && errors === 0,
+          'scenario u5: zero (quota) errors under the DEFAULT quota',
+          { quotaErrors, errors });
+        expect(ok === 1, 'scenario u5: every byte must have verified', { ok });
+        expect(sum === U5_EXPECTED_SUM,
+          'scenario u5: the running checksum must match the pattern sum',
+          { sum, expected: U5_EXPECTED_SUM });
+        expect(instrLast < FAMILY.INSTR,
+          'scenario u5: the verify frame must fit the FRAME instruction budget',
+          { instrLast, frameBudget: FAMILY.INSTR });
+        const msPerFrame = msF / U5_FRAMES;
+        expect(msPerFrame < 45,
+          'scenario u5: the verify frame must complete inside the 50 ms deadline with margin',
+          { msPerFrame });
+        result.scenarios.u5_verify_bytes_default = {
+          probe: '64 KiB byte-wise verify, data:byte(i) 2x per byte (socket E2E verify_bytes shape), DEFAULT quota',
+          bytes: VERIFY_BYTES, framesRun: U5_FRAMES, ms: msF, msPerFrame, loadMs,
+          done, u5Ok: ok, u5Sum: sum, instrLast,
+          quotaErrors, errorCount: errors,
+        };
+      }
+    }
+
+    result.asserts = 'all scenarios a-u (incl. u5) passed';
     return result;
   } finally {
     if (watchdog) clearTimeout(watchdog);

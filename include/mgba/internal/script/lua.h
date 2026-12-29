@@ -69,11 +69,63 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *  - CPU (wall-clock deadline): every external invocation and every
  *    callback batch gets a deadline derived from the instruction limit:
  *    clamp(instructionLimit/100000, 5, 50) milliseconds (200k -> 5 ms,
- *    5M -> 50 ms; limit 0 disables the deadline). It is checked at the
+ *    5M -> 50 ms; limit 0 disables the deadline) — EXCEPT a load's chunk
+ *    run, which gets the one-shot load budget below. It is checked at the
  *    entry of every external invocation, in the count hook, in the heavy-C
  *    wrappers, and in the allocator on sizable operations (>= 64 KiB
  *    growth and big frees). A deadline trip sets the same sticky
  *    quota-exceeded flag as the instruction budget.
+ *
+ *    The heavy-C wrapper checkpoint reads the clock THROTTLED: between
+ *    two real reads it only counts, and it reads when >= 256 wrapper
+ *    checkpoints have accumulated since the last read OR >= 4096 charged
+ *    units have advanced since it (a heavy pre-charged call crosses the
+ *    instruction arm in its own post-check). The counters are pre-armed
+ *    at every external invocation entry, so the first checkpoint of each
+ *    invocation always reads. Residual overshoot: between two real reads
+ *    at most 255 light wrapper calls or < 4096 charged units can pass an
+ *    already-tripped deadline before the next read catches it — the count
+ *    hook (10k instructions) and allocator (>= 64 KiB) checkpoints are
+ *    unchanged and unthrottled. Measured rationale (wasm build, where
+ *    clock_gettime crosses into JS/performance.now): the socket E2E's
+ *    byte-wise verify loop — data:byte(i) twice per byte over 64 KiB,
+ *    131k wrapper calls / 262k clock reads per frame, ~0.7M charged
+ *    instructions — measured 52-55 ms per frame against the 50 ms
+ *    deadline (32 ms with the quota disabled: ~20 ms of pure clock-read
+ *    platform cost eating the user's budget), so a legitimate adapter
+ *    frame timed out. No budget number changes: frame 5M/50 ms, load
+ *    50M/500 ms, batch aggregate and memory are all intact; only the
+ *    frequency of this one checkpoint's clock read is throttled.
+ *
+ *  - CPU (load chunk-run budget): the chunk run of a load (the engine's
+ *    run() of the just-compiled chunk, mScriptContextLoadVF's second half)
+ *    is a one-shot, host-initiated external invocation — not a recurring
+ *    60 Hz frame callback — so it gets its own finite budget derived from
+ *    the configured limit: an effective instruction limit of 10x the
+ *    configured limit (saturating; the configured limit can be up to
+ *    INT_MAX via the bridge while the engine counts in uint64_t) and a
+ *    deadline of clamp(instructionLimit/10000, 50, 500) ms (default 5M ->
+ *    50M instructions / 500 ms; 200k -> 50 ms; configured 0 = unlimited,
+ *    both). Every charging mechanism (count hook, allocator charge,
+ *    heavy-C wrappers and the pattern estimator's ~2x cap and remaining
+ *    budget) enforces this EFFECTIVE limit for the per-invocation checks;
+ *    batch-aggregate checks keep using the configured limit. Measured
+ *    justification: a legitimate adapter-shaped script does heavy init in
+ *    top-level code (tables, socket-shim setup with per-object closures —
+ *    the socket proof's top level runs 4x2000 socket operations in ~71 ms
+ *    / ~1.3M instructions, 26% of the 5M instruction budget but past the
+ *    50 ms frame deadline). The load budget stays finite: an abusive
+ *    top-level loop is still cut, once, at <= 500 ms (plus one C unit of
+ *    overshoot) — not per frame. A load entered while another invocation
+ *    is already running (invokeDepth > 0, e.g. a nested host-initiated
+ *    load) gets NO new budget: it shares the outer invocation's, and a
+ *    load inside an open callback batch is additionally bounded by the
+ *    batch aggregate/deadline. Memory limits are unchanged in loads. The
+ *    "start" handler stays callback-class (bounded like a frame callback,
+ *    batch aggregate included): heavy one-shot init belongs in the load's
+ *    top level, which is the path the load budget exists for. The derived
+ *    load budget is observable via mScriptLuaStats (loadInstructionLimit /
+ *    loadDeadlineMs; 0 = unlimited).
  *
  *  - Callback batch aggregate: all callbacks fired by one outermost
  *    mScriptContextTriggerCallback (a "frame", "start", "keysRead", ...
@@ -86,7 +138,9 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    each; the next batch starts fresh. A nested trigger (e.g.
  *    emu:runFrame() inside a frame callback) joins the running batch.
  *    Invocations outside any batch (a load's chunk run) are bounded only
- *    by the per-invocation budget.
+ *    by their own per-invocation budget (the load budget above); a load
+ *    run with a batch open is bounded by the aggregate as well, which
+ *    always uses the configured limit.
  *
  *  - Hook always installed: the count hook is armed on the main thread and
  *    on every coroutine thread regardless of the current limit, and
@@ -127,6 +181,8 @@ struct mScriptLuaStats {
 	uint64_t instructionLimit; /* 0 = unlimited */
 	uint64_t instructionLast;  /* approx. instructions in the last completed external invocation */
 	uint64_t aggregateInstructionLast; /* approx. instructions charged to the last completed callback batch */
+	uint64_t loadInstructionLimit; /* derived chunk-run budget: 10x instructionLimit, saturating (0 = unlimited) */
+	uint64_t loadDeadlineMs;       /* derived chunk-run deadline: clamp(instructionLimit/10000, 50, 500) ms (0 = unlimited) */
 	size_t memoryLimit;        /* 0 = unlimited */
 	size_t memoryUsed;         /* bytes currently held by Lua-side allocations */
 	size_t memoryPeak;         /* high-water mark of memoryUsed */

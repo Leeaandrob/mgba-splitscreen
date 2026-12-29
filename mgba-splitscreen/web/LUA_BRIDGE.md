@@ -73,6 +73,8 @@ returned as a value.
 | 8 | Last error code (table below) |
 | 9 | Consecutive identical error logs suppressed |
 | 10 | Approx. instructions charged to the last completed **callback batch** (the aggregate; 0 if no batch ran since the last reset) |
+| 11 | Derived **load chunk-run budget**: 10× the instruction limit, saturating (default 50,000,000; `INT_MIN` if it does not fit an int; 0 = unlimited) |
+| 12 | Derived **load deadline** in ms: `clamp(instructionLimit/10000, 50, 500)` (default 500; 0 = unlimited) |
 
 Error codes (`mgs_script_quota_stat(8)` and the classification behind
 `mgs_script_copy_last_error`): `0` none, `1` instruction quota, `2` memory
@@ -117,7 +119,13 @@ Every Lua engine context in this fork is bounded (engine side:
   **pre-charges an estimate of the C work before delegating** to the stashed
   original (charges capped at ~2× the limit; exhaustion raises the
   `(work budget)` variant **before the work starts**), checks the deadline
-  before and after delegating, and delegates untouched for non-estimable
+  before and after delegating — a **throttled checkpoint since FIX3b**:
+  between two real reads it only counts wrapper calls and charged units,
+  and reads the clock at ≥ 256 calls or ≥ 4096 charged units accumulated
+  since the last read (pre-armed at every external entry, so the first
+  checkpoint of an invocation always reads; measured rationale and the
+  bounded residual overshoot are documented under the wall-clock bullet
+  and the residual list) — and delegates untouched for non-estimable
   argument shapes so the original's own error text surfaces:
   - `collectgarbage` (`'collect'`/`'step'`: live-heap-bytes/16 — a full GC
     traces the whole live heap); `string.rep` (estimated result size/16;
@@ -199,12 +207,60 @@ Every Lua engine context in this fork is bounded (engine side:
 - **CPU (wall-clock deadline)** — every external invocation and every
   callback batch gets a deadline derived from the instruction limit:
   `clamp(instructionLimit/100000, 5, 50)` ms (200k → 5 ms, 5M → 50 ms; limit 0
-  disables the deadline). An invocation's deadline never extends past its
+  disables the deadline) — **except a load's chunk run, which gets the
+  one-shot load budget below**. An invocation's deadline never extends past its
   batch's. It is checked at external-invocation entry, in the count hook, in
   the wrappers, and in the allocator on sizable operations (growth ≥ 64 KiB
   and frees of blocks ≥ 64 KiB). A trip sets the same sticky flag as the
   instruction budget; the allocator denies the current allocation, so the
-  error usually surfaces as the `(work budget)` variant.
+  error usually surfaces as the `(work budget)` variant. **Since FIX3b the
+  wrapper checkpoint reads the clock throttled** (measured rationale: the
+  socket E2E's byte-wise verify loop — `data:byte(i)` twice per byte over
+  64 KiB, 131k wrapper calls / 262k clock reads per frame, only ~0.7M
+  charged instructions — measured 52–55 ms per frame against the 50 ms
+  deadline and died mid-verify, while the identical loop with the quota
+  disabled took 32 ms: ~20 ms of pure clock-read platform cost
+  (wasm `clock_gettime` → JS `performance.now`) eating the user's budget;
+  single-read loops measured 35 ms armed vs 16 ms off). Between two real
+  reads the checkpoint only counts: it reads when ≥ 256 wrapper
+  checkpoints have accumulated since the last read **or** ≥ 4096 charged
+  units have advanced since it (a heavy pre-charged call crosses the
+  instruction arm in its own post-check), and the counters are pre-armed at
+  every external invocation entry so the first checkpoint of each
+  invocation always reads. Residual overshoot: at most 255 light wrapper
+  calls or < 4096 charged units can pass an already-tripped deadline
+  between two reads; the hook (10k instructions) and allocator (≥ 64 KiB)
+  checkpoints are unchanged. No budget number changes: frame 5M/50 ms,
+  load 50M/500 ms, batch aggregate and memory are all intact.
+- **CPU (load chunk-run budget)** — the chunk run of a load
+  (`mScriptContextLoadVF`'s second half: the engine runs the just-compiled
+  chunk) is a one-shot, host-initiated external invocation — the
+  adapter-shaped top-level init path — not a recurring 60 Hz frame callback,
+  so it derives its own finite budget from the **configured** limit:
+  - effective instruction limit = **10× the configured limit**, saturating
+    (the bridge accepts limits up to `INT_MAX`; the engine counts in
+    `uint64_t`, so the multiply never wraps);
+  - deadline = `clamp(instructionLimit/10000, 50, 500)` ms (default 5M →
+    **50M instructions / 500 ms**; 200k → 50 ms; 1 → 50 ms, but the
+    10-instruction budget trips first);
+  - configured limit 0 = unlimited for both (explicit).
+  Every per-invocation ceiling — the count hook, the allocator work charge,
+  the heavy-C wrapper charges and the pattern estimator's ~2× cap and
+  remaining budget — enforces this **effective** limit; batch-aggregate
+  checks keep the **configured** limit, so a load with a batch open never
+  buys aggregate headroom. A load entered while another invocation is
+  running (nesting depth > 0) gets **no** new budget: it shares the outer
+  invocation's. The memory cap is unchanged in loads. Justification
+  (measured): the socket proof's legitimate top-level init — 4 loops of
+  2000 socket operations through the shim's per-object closures — runs
+  ~71 ms / ~1.3M instructions: 26% of the 5M instruction budget, but past
+  the 50 ms frame deadline, so the socket proof failed its load before this
+  round. Containment of an abusive top-level loop is still finite: it is
+  cut at ≤ 500 ms (plus one C unit of overshoot), once per load — not per
+  frame. Alternatives rejected: raising the global deadline (would weaken
+  per-frame contention), exempting socket operations from the quota (a
+  free CPU bypass), and restructuring the socket proof into callbacks
+  (would hide the real adapter init pattern the budget must support).
 - **Callback batch aggregate** — all callbacks fired by one outermost
   `mScriptContextTriggerCallback` (a `frame`, `start`, `keysRead`, … event)
   share **one** aggregate instruction budget with the same ceiling as the
@@ -214,8 +270,10 @@ Every Lua engine context in this fork is bounded (engine side:
   deadline) is exhausted, each remaining callback of that batch **fails fast
   without executing** and records one quota error (message variant
   `(callback batch exhausted)`); the next batch starts fresh. Invocations
-  outside any batch (a load's chunk run) are bounded only by the
-  per-invocation budget. Trade-off: a legitimate script with many heavy
+  outside any batch (a load's chunk run) are bounded only by their own
+  per-invocation budget (the load budget above); the aggregate always
+  uses the **configured** limit, even when a load runs with a batch open.
+  Trade-off: a legitimate script with many heavy
   callbacks in one frame is cut at the shared ceiling even if each individual
   callback would fit its own budget — raise the quota for such scripts.
 - **Anti-bypass** — the engine replaces `pcall`, `xpcall`,
@@ -258,14 +316,20 @@ Every Lua engine context in this fork is bounded (engine side:
 instructions per external invocation and 32 MiB of Lua memory
 (`mSCRIPT_LUA_DEFAULT_*`). The bridge tightens memory per session in
 `mgs_script_init` to the **Family Mode defaults: 5M instructions / 16 MiB**
-(`MGS_FAMILY_*`), re-applied on every `mgs_script_restart`. Justification:
+(`MGS_FAMILY_*`), re-applied on every `mgs_script_restart`; a load's chunk
+run derives 50M instructions / 500 ms from the same configured limit (the
+load budget above). Justification:
 the measured baseline of one fresh context (openlibs + socket prelude + sandbox
 prelude + `emu` adapter) is ~38 KB of Lua-allocator memory, so 16 MiB is ~450x
 headroom; 5M VM instructions plus the 50 ms wall-clock deadline and the
 allocator/wrapper work charges is roughly two orders of magnitude beyond any
-sane per-frame script. Coverage qualification: every runaway *measured* (VM
+sane per-frame script, and the 10×/500 ms load budget covers one-shot
+adapter init (measured: the socket proof's ~71 ms / ~1.3M-instruction
+top-level) with ~7× time headroom while staying finite. Coverage
+qualification: every runaway *measured* (VM
 spins, allocation storms, heavy-C loops, and the pattern shapes the estimator
-recognizes — see the q–t gate rows) is cut at ≤ ~52–60 ms/frame; a pathological
+recognizes — see the q–t gate rows) is cut at ≤ ~52–60 ms/frame, and an
+abusive top-level load at ≤ ~500 ms once; a pathological
 shape the pre-charge estimator does not recognize remains bounded only by the
 deadline checkpoints (the residual above), not by a hard mid-call cut. The
 engine default is finite rather than unlimited because this fork is a Family
@@ -276,8 +340,8 @@ Mode product first; hosts can raise/remove limits via `mScriptEngineLuaSetQuota`
 
 Before loading user scripts, a Lua prelude clears `io`, `os`, `package`,
 `debug`, `require`, `dofile`, `loadfile`, `load`, and `socket`. Script filenames
-have no slash so the engine does not add its `require` shim. The bridge does
-not attach the socket, storage, or raw input script APIs. String, table, math,
+have no slash so the engine does not add its `require` shim. The bridge attaches the socket only when a synchronous `mgsSocketHost` is
+provided; storage and raw input script APIs remain unattached. String, table, math,
 coroutine, utf8, print, warn, callbacks, and `emu` remain available. `emu`
 intentionally exposes memory of player 0's own core. With the quota work the
 sandbox is surface reduction **plus** CPU/memory containment, but it is still
@@ -331,7 +395,7 @@ After building, from the repository root:
 
 ```sh
 node mgba-splitscreen/web/proof/proof-node.mjs          # wave-2 regression
-node mgba-splitscreen/web/proof/quota-proof-node.mjs    # wave-3 quota proof (a-t)
+node mgba-splitscreen/web/proof/quota-proof-node.mjs    # wave-3 quota proof (a-u)
 ```
 
 Browser (Chromium headless via Playwright; reuse `proof-browser.mjs` with
@@ -430,7 +494,10 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
   `big:find(a^100000 b, 1, true)` per frame, rejected up front by the
   F-term every frame, fast.
 - **s. new-wrapper fidelity (FIX2)** — 94 exact-result checks across
-  three loads (each load's chunk run is one 50 ms invocation): find/match
+  three loads (each load's chunk run is one invocation with its own load
+  budget — 500 ms at the default since FIX3; the fixtures were sized for
+  the old 50 ms deadline and still fit trivially, so the split is kept):
+  find/match
   captures and dates, anchored patterns, init offsets incl. negative,
   plain find, classes/sets/`%b`/`%f`/backreferences, gmatch word
   iteration (incl. the 5.4 `init` argument), every gsub replacement form
@@ -443,14 +510,47 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
   Zero errors.
 - **t. other heavy-C containment (FIX2)** — at the default quota, four
   loops: `table.sort` on a pre-built 50k-element table of 85-byte strings
-  (the reviewer's 200k reverse-sorted 7-char fixture cannot be built
-  inside the 50 ms load deadline — 200k `string.format` calls — so the
-  fixture was shrunk to the same charge model, noted in the result),
+  (the reviewer's 200k reverse-sorted 7-char fixture exceeded the 50 ms
+  load deadline this fixture was shrunk under; the FIX3 load budget
+  (500 ms) would fit its build, but the fixture is kept for continuity
+  with the recorded gate numbers and still exercises the same charge
+  model),
   `utf8.len` on a 4 MiB string, a single `string.format('%100000000d', 1)`
   per frame, and `table.move` on a 200k-element table. One quota error
   per frame each, host advancing; the sort/format phases trip the
   pre-charge instantly (~0.4 ms/frame), utf8/move are deadline-clamped
   (~51–52 ms/frame).
+- **u. load chunk-run budget (FIX3)** — the load's chunk run is a
+  one-shot host invocation with its own finite budget (10× the
+  configured instruction limit; `clamp(limit/10000, 50, 500)` ms —
+  default 50M/500 ms), replacing the frame-recurrence deadline that
+  made the socket proof's legitimate ~71 ms / ~1.3M-instruction
+  top-level init fail:
+  - **u1** a big legitimate top-level load (150k-entry table build + 40
+    read passes; measured Lua memory peak ~8.4 MiB, half the 16 MiB cap)
+    loads under the default quota with `instr_last` between the 5M frame
+    budget and the 50M load budget, wall time between 50 ms and 500 ms,
+    zero new quota errors, and selectors 11/12 reporting the derived
+    50,000,000 / 500 (selector 0 still reports the configured 5M);
+  - **u2** an abusive top-level `while true do end` fails the load
+    contained (`-4`, quota-instructions, near the load budget — not
+    hanging), and a good load right after succeeds (host alive);
+  - **u3** `set_quota(1, mem)`: the derived load budget is 10
+    instructions / 50 ms (selectors 11/12), the spin load fails fast and
+    contained (no abort — the entry is allocation-free), and a good
+    load works after restoring the default quota;
+  - **u4** after a big load, 5 frames with a spinning frame callback
+    are still contained by the FRAME budget: one quota error per frame,
+    host frames advancing, ms/frame far below the load deadline (no
+    budget leak from the load into frames);
+  - **u5 (FIX3b)** a frame callback verifying 64 KiB byte-wise with
+    `data:byte(i)` twice per byte — the socket E2E host's
+    `verify_bytes` shape, 131k wrapper calls per frame — completes
+    under the DEFAULT quota: the completion marker increments on
+    every frame, zero quota errors, checksum matches, and the frame
+    fits the 50 ms deadline with margin (before FIX3b this exact
+    shape died mid-verify on ~20 ms of clock-read platform cost —
+    the E2E timeout).
 
 The wave-2 proof (`proof.mjs` family) continues to run unchanged as a
 regression gate.
@@ -557,7 +657,9 @@ within noise of the previous gate; `p` fidelity 1/1 across the board).
 Scenario s is split across three `mgs_script_load`s because each load's
 chunk run is one 50 ms invocation and the larger-uses fixtures (256 KiB
 pattern scans, 64 KiB gsub/gmatch, 4 MiB plain find) do not fit together
-under one deadline — noted in the scenario.
+under one deadline — noted in the scenario. (FIX3 note: a load's chunk
+run is now one 500 ms load-budget invocation; the recorded numbers were
+measured under the 50 ms deadline of that round, and the split is kept.)
 
 **Chromium headless proof** (`proof-browser.mjs`, `PROOF_URL` → `quota.html`,
 headless shell r1260): exit 0, all scenarios a–t, counter 601, q 0.46
@@ -588,7 +690,144 @@ but only unit-exercised via the proof**: the Lua 5.1–5.3 branch of the
 estimate path for Lua < 5.3 (no `lua_isinteger` there, so the wrapper
 delegates and the allocator's charge alone bounds it).
 
+## FIX3 measured gate run (2026-12-29, same machine/toolchain: nobara-pc, emcc 7.0.5, node v25.4.0)
+
+This round covers the FIX3 load-budget work: the chunk run of a load is a
+one-shot, host-initiated invocation and now derives its own finite budget
+from the configured limit — effective instructions 10× the limit
+(saturating), deadline `clamp(limit/10000, 50, 500)` ms — while frames,
+callbacks, batch aggregates, `start` handlers and the memory cap keep their
+existing budgets. Implemented by the opencode agent (glm-5.3); numbers below
+are that agent's runs on this machine.
+
+**Why (measured)**: the socket proof's legitimate top-level init — 4 loops
+of 2000 socket operations through the shim's per-object closures — needs
+**72.7 ms / 1,323,394 instructions** (default quota): only 26% of the 5M
+instruction budget, but past the 50 ms frame-recurrence deadline, so
+`socket-node.mjs` failed its load with `MGS_QUOTA: instruction limit
+exceeded (time budget)` (raising the limit to 20M did not help — the clamp
+was the binding constraint). With the load budget the same load runs rc=0,
+0 quota errors, selectors 11/12 = 50,000,000/500. Raising the global
+deadline, exempting socket ops or restructuring the proof into callbacks
+were rejected (would weaken frame contention / open a free-CPU bypass /
+hide the real adapter init pattern).
+
+**Build**: `bash mgba-splitscreen/web/build.sh` exit 0. Artifact sizes vs
+the socket-merge build: wasm **1,206,285 B** (+652 B, +0.05% over
+1,205,633), js 73,316 B, `libmgba.a` 1,877,314 B, `liblua.a` 327,062 B.
+The +652 B is the two struct fields, the two derivation helpers, the
+external-entry budget selection and the two stat selectors.
+
+**Node quota proof** (`quota-proof-node.mjs`, scenarios a–u, 2 runs, both
+exit 0; run 1 / run 2, ~5.2–5.5 s per run):
+
+| Scenario | Measured |
+| --- | --- |
+| u1 | big legitimate load (150k table + 40 read passes): rc 0, `instr_last` **18,862,146** (identical both runs; > 5M frame budget, < 50M load budget), loadMs **135.5 / 130.3** (> 50 ms old deadline, < 500 ms load deadline), 0 errors, selectors 0/11/12 = **5,000,000 / 50,000,000 / 500** |
+| u2 | top-level `while true do end`: load `-4` in **328.8 / 261.1 ms** (the 50M instruction budget trips first at ~152M instr/s; the 500 ms deadline is the backstop), quota-instructions, MGS_QUOTA marker; a good load right after: `u2_ok = 7` |
+| u3 | `set_quota(1)`: selectors 11/12 = **10 / 50**; spin load `-4` in **0.11 / 0.09 ms** (first count-hook firing, no abort — the entry is allocation-free); default restored, good load `u3_ok = 3` |
+| u4 | big load + frame-spin callbacks: load 145.8 / 130.7 ms, then 5 frames = 5 quota errors, host **5/5**, **29.7 / 27.3 ms per frame** (the frame budget — not the load budget — contains the spin; no leak) |
+
+a–t all re-passed on the same build. One expected number change: the
+load-time pcall-bypass of scenario **c** (a contained *load*, not a frame)
+now measures **285.6 / 250.3 ms** — it is bounded by the 500 ms load budget
+instead of the old 50 ms frame deadline (was 26.4/25.6 ms in the wave-3
+gate); its assertion (`< 5000 ms`) still passes. Frame-side numbers are
+unchanged within noise: a 252.5/239.2 ms per 600 frames, j **52.3/51.4
+ms/frame** (deadline-clamped as before), s 94/94 with 0 errors.
+
+**Socket proof** (`socket-node.mjs`, NOT modified): PASS, exit 0, 3 runs
+(0.11–0.14 s each whole run) — `{"sandbox_ok":1,"surface_ok":1,
+"gc_skipped":0,"host_live":0}`. Its load chunk run measured separately
+under the default quota: **72.7 ms / 1,323,394 instructions**, rc 0, 0
+quota errors, Lua memory peak 110,446 B (a custom probe reusing the
+proof's exact source; the proof file itself is untouched).
+
+**Wave-2 regression** (`proof-node.mjs` on the FIX3 build): counter 0→601,
+`sandbox_ok=1`, `libs_ok=1`, baseline 237.0 ms / callback 232.3 ms for 600
+frames each — the load-budget derivation adds nothing measurable to the
+per-frame path.
+
+## FIX3b measured gate run (2026-12-29, same machine/toolchain: nobara-pc, emcc 7.0.5, node v25.4.0)
+
+This round is the FIX3b sub-change of the quota work: the heavy-C wrapper
+checkpoint (`_luaQuotaTimeTrip`) now reads the wall clock **throttled** —
+a real read only at ≥ 256 accumulated wrapper checkpoints or ≥ 4096 charged
+units since the last read, counters pre-armed at every external invocation
+entry — while every budget number stays untouched (frame 5M/50 ms, load
+50M/500 ms, batch aggregate, memory). Implemented by the opencode agent
+(glm-5.3) on top of the socket+quota merge; numbers below are that agent's
+runs on this machine. No quota check was weakened: the count hook
+(10k instructions), allocator (≥ 64 KiB), precharge and the direct
+`collectgarbage`/`string.rep` deadline checks are byte-identical, and a
+throttled read still checks both the invocation and the batch deadline via
+the same `_luaQuotaDeadlineTripped`.
+
+**Why (measured by the coordinator, in the wasm build where every
+`clock_gettime` crosses into JS/`performance.now`)**: the socket E2E's
+host-side `verify_bytes` — `data:byte(i)` twice per byte over a 64 KiB
+take, i.e. 131,072 wrapper calls and **262,144 clock reads per frame** —
+charges only ~0.7M instructions (14% of the default 5M budget), but the
+frame measured **52–55 ms** against the 50 ms deadline and died mid-verify
+with a `(time budget)` quota error → E2E timeout. The identical loop with
+the quota disabled took **32 ms** (≈20 ms of pure clock-read platform cost
+eating the user's budget), and a single-read-per-byte variant measured
+35 ms armed vs 16 ms off. The baseline E2E with the fork's socket merge but
+without the quota passed twice; with quota+socket (pre-FIX3b) it timed out.
+Throttling to ~1k reads/frame recovers the frame without moving any
+budget. Alternatives rejected: raising the 50 ms deadline (would weaken
+frame contention), exempting the wrappers (a free-CPU bypass), or charging
+the reads to the script (double-charging platform cost).
+
+**Build**: `bash mgba-splitscreen/web/build.sh` exit 0. Artifact sizes vs
+the pre-FIX3b socket+quota working tree: wasm **1,206,413 B** (+85 B over
+1,206,328), js 73,316 B, `libmgba.a` 1,877,448 B, `liblua.a` 327,062 B.
+The +85 B is the two throttle fields, the two `_LUAQ_TIME_TRIP_*`
+constants, the arm check in `_luaQuotaTimeTrip` and the pre-arm at
+external invocation entry.
+
+**Node quota proof** (`quota-proof-node.mjs`, scenarios a–u5, 2 gate runs +
+1 recapture, all exit 0; run 1 / run 2):
+
+| Scenario | Measured |
+| --- | --- |
+| u5 | 64 KiB byte-wise verify, `data:byte(i)` 2×/byte, DEFAULT quota: **5/5 frames complete** (`u5_done` 5), `u5_ok=1`, checksum **8,355,840** (matches the pattern sum), `quota_errors` delta **0**, `errors` delta **0**, `instr_last` **1,181,072** (< 5M frame budget), **33.25 / 32.10 ms per frame** — inside the 50 ms deadline with ~35% margin (this exact shape died at 52–55 ms pre-FIX3b); load 17.0 / 16.0 ms |
+| j | 4 MiB `string.rep` + `collectgarbage` × 300 @ default: 20 quota errors / 20 frames, host 20/20, `instr_last` **1,836,540** (all runs), **64.05 ms/frame** (recapture run: 54.04) — same deadline-clamp family as the FIX3 gate (52.3–60.2), unchanged shape |
+| t | `utf8.len(4 MiB)` 51.58 / 51.38 ms/frame; `table.move` 200k 51.55 / 51.41 ms/frame (deadline clamp unchanged); sort/format pre-charge trips 0.40 / 0.39 ms/frame |
+| u1–u4 | unchanged within noise: u1 `instr_last` 18,862,146, load 127.3 / 128.3 ms; u2 contained spin `-4` in 253.6 / 255.4 ms; u3 `-4` in 0.099 / 0.085 ms; u4 27.7 / 28.5 ms per contained spin frame |
+
+All other scenarios re-passed on the same build (a 0.39 ms/frame, b/c/d/e/f
+through s within their recorded gate ranges).
+
+**Socket proof** (`socket-node.mjs`, NOT modified): exit 0 × 3 —
+`{"sandbox_ok":1,"surface_ok":1,"gc_skipped":0,"host_live":0}`.
+
+**Wave-2 regression** (`proof-node.mjs`): counter 0→**601** / 600 frames,
+`sandbox_ok=1`, `libs_ok=1`, baseline 233.97 ms / callback 229.03 ms
+(overhead −0.008 ms/frame) — the throttle adds nothing measurable to the
+per-frame path.
+
+**Socket E2E, the target failure** (`~/Projects/wave3-e2e`,
+`FORK_WEB_DIR` → this worktree, `scripts/run-socket-e2e.sh`): **PASS,
+exit 0, 2 internal runs** (was: timeout pre-FIX3b; socket-only fork
+baseline passed 2×):
+
+| Run | pingMs | bwMs | rttAvgMs | bandwidth | hostSent/Recv | guestSent/Recv | hostEof | errors | reconnect (g-s/g-r/h-s/h-r) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 796.20 | 144.20 | 15.92 | 1.73 MiB/s | 478 / 275,912 | 275,912 / 478 | 2 | 0 | 16/15/15/16 |
+| 2 | 796.10 | 148.10 | 15.92 | 1.69 MiB/s | 478 / 275,912 | 275,912 / 478 | 2 | 0 | 16/15/15/16 |
+
+The 256 KiB bandwidth take is verified byte-wise in ~6 frames of ≤ 64 KiB
+each (`verify_bytes`), the exact shape scenario u5 exercises headlessly.
+
+Residual (documented above and in `lua.h`): between two real reads at most
+255 light wrapper calls or < 4096 charged units can pass an
+already-tripped deadline before the next read trips — the hook and
+allocator checkpoints are unthrottled, so VM-executing or allocating loops
+keep meeting the clock at their original granularity.
+
 ## Third-party attribution (MIT)
+
 
 The `coroutine.wrap` machinery in `src/script/engines/lua.c`
 (`_luaQuotaAuxresume`, `_luaQuotaAuxwrap`, `_luaQuotaCoWrap`) is adapted from
@@ -644,7 +883,25 @@ source comment at the adapted functions.
 - **The deadline is wall-clock approximate and device-dependent** (Emscripten
   `clock_gettime` over `performance.now`), and one C unit of work can
   overshoot it before the next checkpoint: the default-quota heavy-C probe
-  measures 52–60 ms per contained frame against the 50 ms clamp.
+  measures 52–60 ms per contained frame against the 50 ms clamp, and a
+  contained abusive load overshoots its 500 ms clamp the same way (one
+  checkpoint unit, once per load). Since FIX3b the wrapper checkpoint
+  reads the clock throttled, adding one bounded term to that overshoot:
+  between two real reads at most **255 light wrapper calls or < 4096
+  charged units** can pass an already-tripped deadline (e.g. a tight loop
+  of uncharged wrapper calls past the deadline adds at most ~255 calls
+  before the next read trips) — the count hook (10k instructions) and
+  allocator (≥ 64 KiB) checkpoints are unchanged, so a loop that also
+  executes VM work or allocates meets an unthrottled checkpoint as
+  before.
+- **Heavy one-shot init in a `"start"` handler is bounded like a frame
+  callback** (the 5–50 ms deadline and the callback-batch aggregate): the
+  load budget covers only the load's own chunk run, by design — `start`
+  fires per attach epoch and joins a batch with the frame-recurrence
+  budget. Scripts needing heavy one-shot init should do it in the load's
+  top level, which is the path the load budget exists for (the residual:
+  a script that insists on heavy `start` init will be cut there and must
+  raise the quota or restructure).
 - **C-runtime allocations are outside the memory cap.** `struct mScriptValue`,
   `mScriptString`, adapter tables and the like are malloc'd by the C runtime,
   not the Lua allocator; the cap covers Lua-side memory only (that is what
@@ -688,3 +945,73 @@ source comment at the adapted functions.
   compat (future DataChannel-backed `socket`), and long-run GC behavior under
   sustained memory-quota pressure (the proof's 20-frame window shows the peak
   stays within the cap).
+Not proven here: Safari/WebKit, a real ROM session, multiplayer/socket
+compat (future DataChannel-backed `socket`), CPU/memory quotas for scripts,
+and `start` callback timing on attach (scripts loaded after attach see
+`emu` directly; deferred-init scripts waiting on `start` need the host to
+fire it, which this bridge does not do yet).
+
+## Opt-in host socket
+
+After the Family Mode prelude, `mgs_script_init` checks for
+`Module.mgsSocketHost.tcp`. Only then it exports `_arcade_socket.create` and
+loads the embedded Lua shim. The shim captures `create`, removes
+`_arcade_socket` and `_socket`, and exposes `socket.bind`, `socket.tcp`, and
+`socket.connect` plus nonblocking socket methods. Without the host, `socket`
+stays nil; the original synthetic proof is unchanged. `io` and `os` remain
+nil in both modes.
+
+The synchronous host methods are `bind(addr,port)`, `tcp()`, `listen(handle)`,
+`accept(handle)`, `connect(handle,host,port)`, `send(handle,Uint8Array)`,
+`receive(handle,cap)`, `hasdata(handle,kind)`, `close(handle,kind)`, and
+`last_error()`. Handles are positive integers; `0` signals allocation or
+accept failure. Other status calls use `-1` on error. `kind` is 0 for a
+session and 1 for a listener. The C bridge clamps receive to 64 KiB, catches
+missing host methods and JS exceptions, and translates failures to
+`nil, message` using the host error string. A failed nonblocking receive
+returns an empty internal mScript string and the shim returns nil plus the
+recorded error. `send(data,i,j)` slices with Lua indices before calling the
+host. `select` is nonblocking even when given a timeout. Failed `connect`
+closes its host handle, so the same socket can retry with a fresh handle;
+calling `connect` again after success returns `nil, "invalid state"`. A fresh
+unconnected `tcp` socket reports `hasdata() == false` (no poll `error`).
+
+Wrapper state is private to method closures. Closing a socket removes it from
+the poll registry and releases its raw userdata; close is idempotent, and
+later methods return `nil, "closed"`. The registry has weak values, so a
+dropped unclosed wrapper can be collected and its raw deinitializer closes
+the host session. `socket._live()` counts registered open wrappers for proofs.
+
+Every boundary copies: Lua string to mScript string, C WASM heap to JS
+`Uint8Array` on send, JS bytes into the WASM heap on receive, and mScript
+string to Lua string. The page adapter makes further copies into and out of
+the Rust hub. No zero-copy claim applies.
+
+After rebuilding the web core, `node mgba-splitscreen/web/proof/socket-node.mjs`
+checks the Lua surface against an in-memory host, including close/EOF, the
+sandbox globals, hidden wrapper state, 2,000-iteration create/close,
+would-block-accept and failed-bind leak loops (`socket._live()` back to
+baseline, host sessions deleted on close), connect retry, edge-triggered
+poll, closed-socket errors, and dropped-socket GC. This proof does not
+exercise the DataChannel or browsers.
+
+The C/EM_JS entry points are `mgs_host_sock_available`, `bind`, `tcp`,
+`listen`, `accept`, `connect`, `send`, `receive`, `hasdata`, `close`, and
+`last_error` (the latter ten with the `mgs_host_sock_` prefix). The Lua
+callback event for readable listeners or sessions is `received`; failures
+dispatch `error`. `add` returns a callback id, `remove` deletes it, and
+`poll` is invoked every emulated frame for open shim sockets. Poll fires
+`received` once on entering ready and `error` once per distinct error; a
+not-ready or would-block observation rearms it. If a callback successfully
+receives or accepts during dispatch, the next poll may fire again while more
+data or connections remain. Frame polling snapshots the registry so callbacks
+can close sockets during dispatch.
+
+Measured gate run (2026-12-29, nobara-pc, coordinator, cross-review fix
+round): `bash mgba-splitscreen/web/build.sh` exit 0; wasm 1,176,135 B
+(+1,929 B vs the 1,174,206 B first socket build; +10,405 B vs the
+1,165,730 B wave-2 socketless build), js 72,956 B. `proof-node.mjs`
+regression PASS (sandbox_ok=1, counter 0->601/600, socket nil without a
+host) and `proof/socket-node.mjs` PASS
+(`{"sandbox_ok":1,"surface_ok":1,"gc_skipped":0,"host_live":0}`).
+Two-browser DataChannel proof lives in superseed-arcade issue #8.

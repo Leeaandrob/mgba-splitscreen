@@ -368,6 +368,7 @@ struct mScriptEngineContextLua {
 	char* lastError;
 	/* Family Mode quota state (see include/mgba/internal/script/lua.h) */
 	uint64_t instructionLimit; /* 0 = unlimited */
+	uint64_t invocationLimit;  /* EFFECTIVE limit of the current external invocation: 10x instructionLimit for a load chunk run, = instructionLimit otherwise (derived at every external entry; 0 = unlimited) */
 	uint64_t instructionCount; /* approx. instructions in the current external invocation */
 	uint64_t instructionLast;  /* approx. instructions in the last completed external invocation */
 	uint64_t aggregateInstructionCount; /* approx. instructions charged to the current callback batch */
@@ -386,8 +387,12 @@ struct mScriptEngineContextLua {
 	bool quotaCounted;         /* this invocation's quota error was already counted */
 	int invokeDepth;           /* _luaInvoke nesting depth (0 = external invocation) */
 	int batchDepth;            /* mScriptEngineLuaBegin/EndCallbackBatch nesting (0 = no batch) */
+	bool invocationIsLoad;     /* the current external invocation is a load chunk run (set at its entry; lets SetQuota re-derive invocationLimit mid-invocation) */
+	bool loadRunPending;       /* _luaRun marked the next _luaInvoke entry as a load chunk run (consumed at that entry, never left set) */
 	int64_t deadlineUs;        /* wall-clock deadline of the current external invocation (0 = unarmed) */
 	int64_t batchDeadlineUs;   /* wall-clock deadline of the current callback batch (0 = unarmed) */
+	uint32_t timeTripCalls;     /* _luaQuotaTimeTrip calls since the last real clock read (FIX3b throttle; pre-armed at every external entry so the first checkpoint of an invocation reads) */
+	uint64_t timeTripInstrMark;/* instructionCount at the last real clock read (FIX3b throttle anchor; only ever set to the current counter, so the unsigned window diff never wraps) */
 };
 
 struct mScriptEngineContextLuaRef {
@@ -438,12 +443,55 @@ static const luaL_Reg _mSTList[] = {
  * invocation; the allocator charges C work (bytes/16) for allocations made
  * inside an invocation so Lua loops driving heavy C functions cannot bypass
  * the CPU budget; pcall/xpcall/coroutine wrappers make a quota error
- * uncatchable so scripts cannot loop through it. */
+ * uncatchable so scripts cannot loop through it.
+ *
+ * Two limits govern the CPU budget (full rationale in lua.h):
+ *   - instructionLimit (configured, set by SetQuota/defaults): the budget
+ *     of every per-invocation check EXCEPT a load chunk run, and of every
+ *     batch-aggregate check and batch deadline, without exception;
+ *   - invocationLimit (effective, derived at each external entry):
+ *     instructionLimit, or 10x instructionLimit when this external
+ *     invocation is a load's chunk run (_luaRun's mark). Every
+ *     per-invocation ceiling — the count hook, the allocator charge, the
+ *     heavy-C wrapper charges and the pattern estimator's ~2x cap and
+ *     remaining budget — compares against the EFFECTIVE limit.
+ * The two are zero together (a configured 0 is unlimited for both), so
+ * "is a limit armed" gates read either; they explicitly read the
+ * configured one. The load chunk run's wall-clock budget is
+ * clamp(configured/10000, 50, 500) ms; every other invocation's is
+ * clamp(configured/100000, 5, 50) ms; the batch deadline is the frame
+ * shape anchored at batch start. */
 
 /* Bytes of allocation growth (or freed block size) that make the allocator
  * check the wall-clock deadline. Small allocations rely on the work charge
  * and the count hook instead; the clock read would dominate their cost. */
 #define _LUAQ_DEADLINE_CHECK_BYTES (64u * 1024u)
+
+/* FIX3b clock-read throttle for the heavy-C wrapper checkpoint. The count
+ * hook meets the clock only every mSCRIPT_LUA_HOOK_INTERVAL (10k)
+ * instructions and the allocator only on >= 64 KiB operations, but
+ * _luaQuotaTimeTrip used to read it at EVERY wrapper entry and exit —
+ * two reads per call. In the socket E2E's byte-wise verify loop
+ * (data:byte(i) twice per byte over 64 KiB: 131072 wrapper calls, 262144
+ * clock reads per frame) that platform cost dominated the frame: the
+ * loop charges only ~0.7M instructions, far inside the default 5M
+ * budget, yet the frame measured 52-55 ms against the 50 ms deadline
+ * (32 ms with the quota disabled — i.e. ~20 ms of pure clock reads, the
+ * wasm clock_gettime crossing into JS/performance.now; single-read
+ * loops measured 35 ms armed vs 16 ms off). Between two real reads the
+ * checkpoint therefore only counts: it reads the clock once >= 256
+ * calls have accumulated since the last real read OR >= 4096 charged
+ * units have advanced since it — a heavy pre-charged call crosses the
+ * instruction arm in its own post-check. Residual overshoot between
+ * two real reads: at most 255 light wrapper calls or < 4096 charged
+ * units past an already-tripped deadline before the next read catches
+ * it; the hook and allocator checkpoints are unchanged, and the
+ * counters are pre-armed at every external invocation entry so the
+ * first checkpoint of each invocation always reads. No budget number
+ * changes — this throttles only the frequency of this one checkpoint's
+ * clock read. */
+#define _LUAQ_TIME_TRIP_CALLS 256u
+#define _LUAQ_TIME_TRIP_INSTR 4096u
 
 /* One byte of charged C work == 1/16 "instruction". The divisor trades
  * accuracy for overhead: at 16 bytes per unit, memset/memcpy-style C work is
@@ -461,6 +509,35 @@ static uint64_t _luaQuotaDeadlineBudgetMs(uint64_t instructionLimit) {
 	}
 	if (ms > 50) {
 		ms = 50;
+	}
+	return ms;
+}
+
+/* Load chunk-run budget (see the block comment in lua.h): the effective
+ * instruction limit of a load chunk run is 10x the configured limit,
+ * saturating — the configured limit can be up to INT_MAX through the
+ * bridge while the engine counts in uint64_t, so the multiply must never
+ * wrap. A configured limit of 0 stays 0 (unlimited, explicit). */
+static uint64_t _luaQuotaLoadInstructionLimit(uint64_t instructionLimit) {
+	if (!instructionLimit) {
+		return 0;
+	}
+	return instructionLimit > UINT64_MAX / 10 ? UINT64_MAX : instructionLimit * 10;
+}
+
+/* Load chunk-run wall-clock budget, in milliseconds:
+ * clamp(limit/10000, 50, 500) — 200k -> 50 ms (floor), 5M -> 500 ms
+ * (ceiling for every configured limit >= 5M). Derived from the
+ * CONFIGURED limit; 0 (unlimited) disables the load deadline entirely,
+ * which the stats reporting handles by special-casing 0 (the clamp alone
+ * would floor it to 50). */
+static uint64_t _luaQuotaLoadDeadlineBudgetMs(uint64_t instructionLimit) {
+	uint64_t ms = instructionLimit / 10000;
+	if (ms < 50) {
+		ms = 50;
+	}
+	if (ms > 500) {
+		ms = 500;
 	}
 	return ms;
 }
@@ -490,16 +567,23 @@ static int64_t _luaQuotaNowUs(void) {
 /* Charge `charge` units of C work against the per-invocation and (when a
  * callback batch is open) the batch-aggregate budgets. Counters always
  * advance — with limit 0 they just count. Returns true while within budget;
- * false means the caller must trip (deny or raise MGS_QUOTA). */
+ * false means the caller must trip (deny or raise MGS_QUOTA).
+ *
+ * The per-invocation check uses the EFFECTIVE limit (invocationLimit —
+ * 10x the configured limit inside a load chunk run, the configured limit
+ * otherwise; both are 0 exactly when the configured limit is 0, so the
+ * unlimited gate below is safe); the batch-aggregate check keeps the
+ * CONFIGURED limit — a load run with a batch open must not buy extra
+ * aggregate headroom (see lua.h). */
 static bool _luaQuotaCharge(struct mScriptEngineContextLua* luaContext, uint64_t charge) {
 	luaContext->instructionCount += charge;
 	if (luaContext->batchDepth > 0) {
 		luaContext->aggregateInstructionCount += charge;
 	}
-	if (!luaContext->instructionLimit) {
+	if (!luaContext->invocationLimit) {
 		return true;
 	}
-	if (luaContext->instructionCount >= luaContext->instructionLimit) {
+	if (luaContext->instructionCount >= luaContext->invocationLimit) {
 		return false;
 	}
 	if (luaContext->batchDepth > 0 && luaContext->aggregateInstructionCount >= luaContext->instructionLimit) {
@@ -509,7 +593,11 @@ static bool _luaQuotaCharge(struct mScriptEngineContextLua* luaContext, uint64_t
 }
 
 /* True when an armed wall-clock deadline (the current invocation's or the
- * open batch's) has passed. Never trips with limit 0 (no deadline is armed). */
+ * open batch's) has passed. Never trips with limit 0 (no deadline is
+ * armed). The gate reads the CONFIGURED limit: a deadline (frame-shape or
+ * load-shape) is armed exactly when it is nonzero — the effective
+ * invocationLimit is zero together with it, so this is an "armed" gate,
+ * not a budget comparison. */
 static bool _luaQuotaDeadlineTripped(struct mScriptEngineContextLua* luaContext) {
 	if (!luaContext->instructionLimit) {
 		return false;
@@ -661,8 +749,8 @@ static void _luaQuotaHook(lua_State* lua, lua_Debug* ar) {
 	if (luaContext->batchDepth > 0) {
 		luaContext->aggregateInstructionCount += mSCRIPT_LUA_HOOK_INTERVAL;
 	}
-	if (!luaContext->instructionLimit) {
-		return; /* limit 0: count only */
+	if (!luaContext->invocationLimit) {
+		return; /* limit 0: count only (invocationLimit is 0 exactly when the configured limit is) */
 	}
 	if (luaContext->quotaExceeded) {
 		/* A trip happened elsewhere (allocator/wrapper denial); propagate it
@@ -670,7 +758,7 @@ static void _luaQuotaHook(lua_State* lua, lua_Debug* ar) {
 		_luaQuotaRaise(lua, "mQMsgInstr");
 		return;
 	}
-	if (luaContext->instructionCount >= luaContext->instructionLimit
+	if (luaContext->instructionCount >= luaContext->invocationLimit
 	    || (luaContext->batchDepth > 0 && luaContext->aggregateInstructionCount >= luaContext->instructionLimit)) {
 		luaContext->quotaExceeded = true;
 		_luaQuotaRaise(lua, "mQMsgInstr");
@@ -1678,11 +1766,31 @@ static int _luaQuotaCallOrig(lua_State* lua, const char* origKey) {
 /* Wall-clock checkpoint shared by every heavy-C wrapper: trips the
  * sticky flag and raises the pinned time-budget error when an armed
  * deadline has passed. Returns 0 to continue; otherwise the caller
- * returns the value unchanged. */
+ * returns the value unchanged.
+ *
+ * FIX3b: the CLOCK READ in this checkpoint is throttled (see
+ * _LUAQ_TIME_TRIP_*). Between two real reads the checkpoint only
+ * counts calls and charged units; a real read happens when either arm
+ * is crossed, uses the same _luaQuotaDeadlineTripped as every other
+ * checkpoint (per-invocation AND open-batch deadline), and restarts the
+ * window. This changes only the frequency of this checkpoint's clock
+ * read — the count hook, allocator, precharge and the direct deadline
+ * checks in collectgarbage/string.rep are NOT throttled, and a trip
+ * still sets the same sticky quotaExceeded flag. */
 static int _luaQuotaTimeTrip(lua_State* lua, struct mScriptEngineContextLua* luaContext) {
-	if (luaContext->instructionLimit && _luaQuotaDeadlineTripped(luaContext)) {
-		luaContext->quotaExceeded = true;
-		return _luaQuotaRaise(lua, "mQMsgTime");
+	if (!luaContext->instructionLimit) {
+		return 0;
+	}
+	++luaContext->timeTripCalls;
+	if (luaContext->timeTripCalls >= _LUAQ_TIME_TRIP_CALLS
+	    || luaContext->instructionCount - luaContext->timeTripInstrMark >= _LUAQ_TIME_TRIP_INSTR) {
+		/* Real checkpoint: read the clock, restart the throttle window. */
+		luaContext->timeTripCalls = 0;
+		luaContext->timeTripInstrMark = luaContext->instructionCount;
+		if (_luaQuotaDeadlineTripped(luaContext)) {
+			luaContext->quotaExceeded = true;
+			return _luaQuotaRaise(lua, "mQMsgTime");
+		}
 	}
 	return 0;
 }
@@ -1690,18 +1798,20 @@ static int _luaQuotaTimeTrip(lua_State* lua, struct mScriptEngineContextLua* lua
 /* Charge a heavy-C estimate before delegating. Host setup (invokeDepth
  * 0) is never charged; with limit 0 the counters advance but nothing
  * is ever rejected (unlimited stays unlimited). Estimates are capped
- * at ~2x the limit so instructionLast stays readable when an estimate
- * is astronomical. Returns 0 to continue; otherwise the caller returns
- * the value (the pinned work-budget error has been raised). */
+ * at ~2x the EFFECTIVE limit of the current invocation (a load chunk
+ * run's budget is 10x the configured one) so instructionLast stays
+ * readable when an estimate is astronomical. Returns 0 to continue;
+ * otherwise the caller returns the value (the pinned work-budget error
+ * has been raised). */
 static int _luaQuotaPrecharge(lua_State* lua, struct mScriptEngineContextLua* luaContext, uint64_t charge) {
 	if (luaContext->invokeDepth == 0) {
 		return 0;
 	}
-	if (!luaContext->instructionLimit) {
+	if (!luaContext->invocationLimit) {
 		_luaQuotaCharge(luaContext, charge); /* unlimited: count only */
 		return 0;
 	}
-	uint64_t cap = luaContext->instructionLimit > UINT64_MAX / 2 ? UINT64_MAX : luaContext->instructionLimit * 2;
+	uint64_t cap = luaContext->invocationLimit > UINT64_MAX / 2 ? UINT64_MAX : luaContext->invocationLimit * 2;
 	if (charge > cap) {
 		charge = cap;
 	}
@@ -1714,18 +1824,20 @@ static int _luaQuotaPrecharge(lua_State* lua, struct mScriptEngineContextLua* lu
 
 /* Remaining budget for the estimator's subject scans (they stop early
  * once the estimate already exceeds it): the tighter of the
- * per-invocation and the open batch-aggregate remainders. Only
- * meaningful while a limit is armed. */
+ * per-invocation remainder against the EFFECTIVE limit (10x the
+ * configured one inside a load chunk run) and the open batch-aggregate
+ * remainder against the CONFIGURED limit. Only meaningful while a limit
+ * is armed. */
 static uint64_t _luaQuotaRemaining(struct mScriptEngineContextLua* luaContext) {
-	uint64_t limit = luaContext->instructionLimit;
-	uint64_t rem;
+	uint64_t limit = luaContext->invocationLimit;
 	uint64_t arem;
+	uint64_t rem;
 	if (!limit) {
 		return _LUAQ_TERM_SAT;
 	}
 	rem = luaContext->instructionCount >= limit ? 0 : limit - luaContext->instructionCount;
-	if (luaContext->batchDepth > 0) {
-		arem = luaContext->aggregateInstructionCount >= limit ? 0 : limit - luaContext->aggregateInstructionCount;
+	if (luaContext->batchDepth > 0 && luaContext->instructionLimit) {
+		arem = luaContext->aggregateInstructionCount >= luaContext->instructionLimit ? 0 : luaContext->instructionLimit - luaContext->aggregateInstructionCount;
 		if (arem < rem) {
 			rem = arem;
 		}
@@ -2976,6 +3088,10 @@ struct mScriptEngineContext* _luaCreate(struct mScriptEngine2* engine, struct mS
 	/* Family Mode defaults: finite and generous (see lua.h). Must be set
 	 * before lua_newstate, which allocates through _luaQuotaAlloc. */
 	luaContext->instructionLimit = mSCRIPT_LUA_DEFAULT_INSTRUCTION_LIMIT;
+	/* Effective per-invocation limit for any charging that happens before
+	 * the first external entry derives it (host setup never charges;
+	 * this just keeps the two fields consistent from the start). */
+	luaContext->invocationLimit = mSCRIPT_LUA_DEFAULT_INSTRUCTION_LIMIT;
 	luaContext->memoryLimit = mSCRIPT_LUA_DEFAULT_MEMORY_LIMIT;
 	luaContext->lua = lua_newstate(_luaQuotaAlloc, luaContext);
 	if (!luaContext->lua) {
@@ -3763,7 +3879,17 @@ bool _luaLoad(struct mScriptEngineContext* ctx, const char* filename, struct VFi
 
 bool _luaRun(struct mScriptEngineContext* context) {
 	struct mScriptEngineContextLua* luaContext = (struct mScriptEngineContextLua*) context;
-
+	/* The chunk run of a load (mScriptContextLoadVF: compile then run) is
+	 * a one-shot, host-initiated external invocation — the adapter-shaped
+	 * top-level init path (tables, shim setup) — not a recurring 60 Hz
+	 * frame callback, so the external entry of _luaInvoke below arms the
+	 * load budget (10x the configured instruction limit,
+	 * clamp(limit/10000, 50, 500) ms; see lua.h) instead of the frame
+	 * budget. The mark is consumed by the very next _luaInvoke entry —
+	 * external (budget armed) or nested (the outer budget stays in force;
+	 * a nested load never gets a second budget) — and never survives it,
+	 * so it cannot leak into a later invocation. */
+	luaContext->loadRunPending = true;
 	return _luaInvoke(luaContext, NULL, luaContext->func);
 }
 
@@ -3920,6 +4046,14 @@ static int _luaInvokeProtected(lua_State* lua) {
 }
 
 bool _luaInvoke(struct mScriptEngineContextLua* luaContext, struct mScriptFrame* frame, int funcRef) {
+	/* Consume the load-chunk-run mark (set by _luaRun immediately before
+	 * this call) before anything else can fail: whichever path follows —
+	 * the external entry that arms the load budget, a nested entry (the
+	 * outer budget stays in force), an activation failure or the batch
+	 * fail-fast below — the mark is cleared so it can never leak into the
+	 * next invocation. */
+	bool loadRun = luaContext->loadRunPending;
+	luaContext->loadRunPending = false;
 	if (!mScriptContextActivate(luaContext->d.context)) {
 		return false;
 	}
@@ -3932,19 +4066,50 @@ bool _luaInvoke(struct mScriptEngineContextLua* luaContext, struct mScriptFrame*
 	bool external = luaContext->invokeDepth == 0;
 	if (external) {
 		luaContext->instructionCount = 0;
+		/* FIX3b: pre-arm the wrapper-checkpoint throttle so the FIRST
+		 * _luaQuotaTimeTrip of this invocation reads the clock (the
+		 * instruction anchor is the just-reset counter); later reads
+		 * happen per the _LUAQ_TIME_TRIP_* arms. The deadline itself is
+		 * armed below, unchanged. */
+		luaContext->timeTripCalls = _LUAQ_TIME_TRIP_CALLS - 1;
+		luaContext->timeTripInstrMark = luaContext->instructionCount;
 		luaContext->quotaExceeded = false;
 		luaContext->memQuotaExceeded = false;
 		luaContext->quotaCounted = false;
+		luaContext->invocationIsLoad = loadRun;
 		if (luaContext->instructionLimit) {
 			/* Wall-clock deadline for this invocation, derived from the
 			 * instruction budget and never extending past the deadline of
-			 * the callback batch it belongs to (if any). */
-			int64_t deadline = _luaQuotaNowUs() + (int64_t) _luaQuotaDeadlineBudgetMs(luaContext->instructionLimit) * 1000;
+			 * the callback batch it belongs to (if any). A load chunk run
+			 * (loadRun, see _luaRun) gets the one-shot load budget: 10x
+			 * the configured instruction limit and
+			 * clamp(limit/10000, 50, 500) ms — a legitimate adapter's
+			 * top-level init (the socket proof: ~1.3M instructions in
+			 * ~71 ms, 26% of the default 5M budget but past the 50 ms
+			 * frame deadline) must load, while an abusive top-level loop
+			 * stays finitely contained (<= 500 ms once, not per frame).
+			 * Every other invocation (frame/callback, start, batch
+			 * member, host call) keeps the frame-recurrence budget. The
+			 * per-invocation checks in the hook, allocator and wrappers
+			 * enforce this EFFECTIVE limit; the batch aggregate below
+			 * keeps the CONFIGURED one. */
+			uint64_t budgetMs;
+			if (loadRun) {
+				luaContext->invocationLimit = _luaQuotaLoadInstructionLimit(luaContext->instructionLimit);
+				budgetMs = _luaQuotaLoadDeadlineBudgetMs(luaContext->instructionLimit);
+			} else {
+				luaContext->invocationLimit = luaContext->instructionLimit;
+				budgetMs = _luaQuotaDeadlineBudgetMs(luaContext->instructionLimit);
+			}
+			int64_t deadline = _luaQuotaNowUs() + (int64_t) budgetMs * 1000;
 			if (luaContext->batchDepth > 0 && luaContext->batchDeadlineUs && deadline > luaContext->batchDeadlineUs) {
 				deadline = luaContext->batchDeadlineUs;
 			}
 			luaContext->deadlineUs = deadline;
 		} else {
+			/* Explicit: a configured limit of 0 is unlimited for both
+			 * budget kinds (per-invocation effective and deadlines). */
+			luaContext->invocationLimit = 0;
 			luaContext->deadlineUs = 0;
 		}
 		/* Fail fast when the callback batch this invocation belongs to has
@@ -4502,6 +4667,15 @@ void mScriptEngineLuaSetQuota(struct mScriptEngineContext* ctx, uint64_t instruc
 	struct mScriptEngineContextLua* luaContext = (struct mScriptEngineContextLua*) ctx;
 	luaContext->instructionLimit = instructionLimit;
 	luaContext->memoryLimit = memoryLimit;
+	/* Keep the effective limit in sync even when SetQuota is called
+	 * reentrantly from a host thunk mid-invocation (the deadline armed at
+	 * entry is not re-derived — pre-existing behavior): a load chunk run
+	 * keeps its 10x derivation, anything else tracks the configured
+	 * limit. Outside an invocation this just keeps the fields consistent
+	 * until the next external entry re-derives them. */
+	luaContext->invocationLimit = luaContext->invocationIsLoad
+		? _luaQuotaLoadInstructionLimit(instructionLimit)
+		: instructionLimit;
 	/* The count hook is NEVER removed — with limit 0 it only counts — so a
 	 * SetQuota(0) -> create coroutine -> re-enable sequence cannot leave a
 	 * thread unhooked (issue #27 review finding 3b). Re-arming the main
@@ -4557,6 +4731,12 @@ void mScriptEngineLuaGetStats(struct mScriptEngineContext* ctx, struct mScriptLu
 	stats->instructionLimit = luaContext->instructionLimit;
 	stats->instructionLast = luaContext->instructionLast;
 	stats->aggregateInstructionLast = luaContext->aggregateInstructionLast;
+	/* Derived load chunk-run budget (see lua.h): pure functions of the
+	 * configured limit, so hosts can observe exactly what a load may
+	 * spend. 0 (unlimited) reports 0 for both — the deadline clamp alone
+	 * would floor a configured 0 to 50 ms. */
+	stats->loadInstructionLimit = _luaQuotaLoadInstructionLimit(luaContext->instructionLimit);
+	stats->loadDeadlineMs = luaContext->instructionLimit ? _luaQuotaLoadDeadlineBudgetMs(luaContext->instructionLimit) : 0;
 	stats->memoryLimit = luaContext->memoryLimit;
 	stats->memoryUsed = luaContext->memoryUsed;
 	stats->memoryPeak = luaContext->memoryPeak;
