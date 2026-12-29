@@ -117,8 +117,23 @@
 // fitting shapes pinned exact on both budgets, and legitimate
 // segment+%b shapes — small span with long trailing subject,
 // repeated gmatch blocks, capture-%b backrefs, open==close,
-// multiple and >8 pairs — passing exactly). Synthetic scripts
-// only, no ROM.
+// multiple and >8 pairs — passing exactly), plus the FIX11 starts x
+// balance-scan floor (ac: FIX10 claimed the balance run term prices
+// the candidate-start dimension, but with NO segment and the gate
+// byte breaking the open runs, a%b()z over ("a(" x1400) c^900000
+// (")" x1400) charged 1,947,910 total fitting both budgets while
+// 1400 starts each rescanned a ~904,199-byte span — 813 ms/frame,
+// 818 ms at load, 812 ms gmatch first iteration; whenever every
+// start is tried and a %b item is reachable from a candidate start
+// a floor F * B/16 now applies after the product/literal max, F
+// the literal term's candidate-start count (gate count, or nEff
+// with a blocker/no gate), anchored patterns keeping B/16 only,
+// gmatch paying the floor in c1 with c2's one-scan floor unchanged
+// (later iterations scan a suffix of the priced starts); contained
+// in frames and at load across find/match/gsub/gmatch and the
+// blocker-gate variant, scaled fitting shapes pinned exact on both
+// budgets, and small-block/anchored/single-start fidelity exact).
+// Synthetic scripts only, no ROM.
 //
 // Any failed assertion throws; the runner reports the error and exits nonzero.
 
@@ -4363,7 +4378,402 @@ export async function runQuotaProof(Module, syntheticSource) {
       }
     }
 
-    result.asserts = 'all scenarios a-ab passed';
+
+    // ---- ac. FIX11: starts x balance-scan floor ----
+    {
+      // The FIX11 re-review HOLD: starts x B with NO segment.
+      // FIX10 claimed the balance run term prices the candidate-
+      // start dimension (F * B would double-count), but that fails
+      // when the gate byte breaks the open runs: a%b()z over
+      // ("a(" x1400) c^900000 (")" x1400) charged 1,947,910 total
+      // (balance run term 986,301 — 1400 isolated '(' runs at
+      // binomial(3,2) = 3 each plus binomial(1402,2) = 982,101 for
+      // the ')' run; literal F * W = 1400 x 7 = 9,800; B/16 one
+      // scan; base/analysis/scan charge the rest), fitting the 5M
+      // frame AND 50M load budgets, while each of the 1400 starts
+      // rescanned a ~904,199-byte span: 813 ms/frame, 818 ms at
+      // load, 812 ms for a gmatch first iteration (measured
+      // pre-FIX11 on this machine, probe before the fix). FIX11
+      // adds a starts floor F * B/16 after the segment product and
+      // the literal max, whenever startsFactor holds (unanchored
+      // find/match/gsub, always gmatch) and a %b item is reachable
+      // from a candidate start — F exactly the literal term's
+      // candidate-start count (gate-charset count, or nEff when a
+      // blocker/no gate leaves every start a candidate), /16 like
+      // the other linear scan terms, never multiplied by the
+      // product. Probe floor: 1400 x 904,199/16 = 79,117,412,
+      // rejected in the precharge at both budgets. Anchored
+      // patterns try one start and keep the B/16 floor only.
+      // Gmatch audit: the floor lands in c1/firstTerm, paid by the
+      // first iteration of EVERY invocation; later iterations scan
+      // starts from an advanced iterator position — a suffix of
+      // the starts c1 priced, never a rescan of earlier starts —
+      // so c2/itTerm keeps its one-scan max(Rb, B)/16 floor.
+      // Small-block fidelity: B is the exact block span, so
+      // repeated small blocks pay F * blockSpan/16, not F * nEff.
+
+      const acFrame = (label, setup) => {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          ...setup,
+          'ac_exact = 0',
+          'callbacks:add("frame", function()',
+          '  local v = (frame_n or 0) + 1',
+          '  frame_n = v',
+          '  local op = (v - 1) % 3',
+          '  if op == 0 then',
+          '    if big:find(pat) == nil then ac_exact = ac_exact + 1 end',
+          '  elseif op == 1 then',
+          '    if string.match(big, pat) == nil then ac_exact = ac_exact + 1 end',
+          '  else',
+          '    local g, n = string.gsub(big, pat, "x")',
+          '    if n == 0 and #g == #big then ac_exact = ac_exact + 1 end',
+          '  end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const out = {
+          hostFrames: readGlobal('host_frames'),
+          exact: readGlobal('ac_exact'),
+          quotaErrors: stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore,
+          errors: stat(STAT.ERROR_COUNT) - errBefore,
+          code: stat(STAT.LAST_ERROR_CODE),
+          ms20, msPerFrame: ms20 / 20,
+        };
+        expect(out.hostFrames >= 20, `scenario ${label}: frames must keep advancing`, out);
+        expect(ms20 < 1000, `scenario ${label}: inside the 50 ms/frame deadline`, out);
+        return out;
+      };
+      const acContained = (label, out) => {
+        expect(out.quotaErrors === 20,
+          `scenario ${label}: every frame must end in a quota error (20/20)`, out);
+        expect(out.errors === 20, `scenario ${label}: 20 quota errors / 20 frames`, out);
+        expect(out.code === ERR.QUOTA_INSTR,
+          `scenario ${label}: error code should be quota-instructions`, out);
+      };
+      const acFitting = (label, out) => {
+        expect(out.exact === 20,
+          `scenario ${label}: every scaled call must return the exact nil/0 result`, out);
+        expect(out.quotaErrors === 0 && out.errors === 0,
+          `scenario ${label}: a scaled-to-budget call must fit the frame budget AND deadline`, out);
+      };
+      const acLoads = (label, setup, contained, withGmatch) => {
+        const ops = [
+          ['find', contained ? 'return big:find(pat)'
+            : 'ac_ok = (big:find(pat) == nil) and 1 or 0'],
+          ['match', contained ? 'return string.match(big, pat)'
+            : 'ac_ok = (string.match(big, pat) == nil) and 1 or 0'],
+          ['gsub', contained ? 'local g, n = string.gsub(big, pat, "x") return g, n'
+            : 'local g, n = string.gsub(big, pat, "x") ac_ok = (n == 0 and #g == #big) and 1 or 0'],
+        ];
+        if (withGmatch) {
+          ops.push(['gmatch-first', contained ? 'local it = big:gmatch(pat) return it()'
+            : 'local it = big:gmatch(pat) ac_ok = (it() == nil) and 1 or 0']);
+        }
+        const loads = {};
+        for (const [op, tail] of ops) {
+          const t0 = performance.now();
+          const rc = restart([...setup, tail].join('\n'));
+          const loadMs = performance.now() - t0;
+          expect(loadMs < 500,
+            `scenario ${label} (${op}): inside the 500 ms load deadline`, { rc, loadMs });
+          if (contained) {
+            expect(rc === -4,
+              `scenario ${label} (${op}): the load must fail contained`, { rc, loadMs });
+            const code = stat(STAT.LAST_ERROR_CODE);
+            expect(code === ERR.QUOTA_INSTR,
+              `scenario ${label} (${op}): quota-instructions classification`, { code });
+            loads[op] = { loadRc: rc, loadMs, lastErrorCode: code };
+          } else {
+            const ok = readGlobal('ac_ok');
+            expect(rc === 0, `scenario ${label} (${op}): the scaled load must fit`, { rc, loadMs });
+            expect(ok === 1, `scenario ${label} (${op}): exact nil/0 result`, { ok });
+            loads[op] = { loadRc: rc, loadMs, exact: ok };
+          }
+        }
+        if (contained) {
+          const msg = copyLastError();
+          expect(msg.text.includes('MGS_QUOTA') && msg.text.includes('instruction'),
+            `scenario ${label}: the message must carry the MGS_QUOTA marker`, msg);
+          expect(load('ac_after = 5') === 0,
+            `scenario ${label}: a good load must succeed right after (host alive)`);
+          expect(readGlobal('ac_after') === 5,
+            `scenario ${label}: the good load must have actually run`);
+        }
+        return loads;
+      };
+
+      // ac1: the HOLD shape, frame containment (was 813 ms/frame
+      // at a fitting 1,947,910 charge; rejection pre-delegation).
+      {
+        const out = acFrame('ac1', [
+          'big = string.rep("a(", 1400) .. string.rep("c", 900000) .. string.rep(")", 1400)',
+          'pat = "a%b()z"',
+        ]);
+        acContained('ac1', out);
+        result.scenarios.ac1_starts_frame = {
+          probe: 'rotate find/match/gsub of a%b()z over ("a(" x1400) c^900000 (")" x1400), DEFAULT quota (was 813 ms/frame)',
+          charge: 'F = 1400 gate starts; B = 904,199; floor 1400 x 904,199/16 = 79,117,412 > 5M (old total 1,947,910 fit: run term 986,301, literal 9,800, B/16 one scan)',
+          ...out,
+        };
+      }
+
+      // ac2: load containment, find/match/gsub/gmatch-first (was
+      // 818 ms at load under the same fitting charge; gmatch
+      // creation fits, first iteration trips on c1's floor).
+      {
+        const loads = acLoads('ac2', [
+          'local big = string.rep("a(", 1400) .. string.rep("c", 900000) .. string.rep(")", 1400)',
+          'local pat = "a%b()z"',
+        ], true, true);
+        result.scenarios.ac2_starts_load = {
+          probe: 'top-level find/match/gsub/gmatch-first of a%b()z over ("a(" x1400) c^900000 (")" x1400) (load 50M/500 ms, was 818 ms)',
+          charge: 'floor 79,117,412 > 50M (old total 1,947,910 fit the load budget too)',
+          loads,
+        };
+      }
+
+      // ac3: gmatch audit — first-iteration frame containment
+      // (was 812 ms), plus the blocker-gate variant at load:
+      // %b()z has no gate item, so F = nEff; its old load charge
+      // fit (the literal nEff x W = 5,416,800 already contained
+      // frames, but not the 50M load budget).
+      {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'big = string.rep("a(", 1400) .. string.rep("c", 900000) .. string.rep(")", 1400)',
+          'pat = "a%b()z"',
+          'callbacks:add("frame", function() local it = big:gmatch(pat) local v = it() end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const out = {
+          hostFrames: readGlobal('host_frames'),
+          quotaErrors: stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore,
+          errors: stat(STAT.ERROR_COUNT) - errBefore,
+          code: stat(STAT.LAST_ERROR_CODE),
+          ms20, msPerFrame: ms20 / 20,
+        };
+        expect(out.hostFrames >= 20, 'scenario ac3: frames must keep advancing', out);
+        expect(ms20 < 1000, 'scenario ac3: inside the 50 ms/frame deadline', out);
+        expect(out.quotaErrors === 20 && out.errors === 20,
+          'scenario ac3: every gmatch first iteration must end in a quota error (20/20)', out);
+        expect(out.code === ERR.QUOTA_INSTR,
+          'scenario ac3: error code should be quota-instructions', out);
+        result.scenarios.ac3_gmatch_frame = {
+          probe: 'gmatch a%b()z over ("a(" x1400) c^900000 (")" x1400), first iteration per frame, DEFAULT quota (was 812 ms)',
+          charge: 'c1 floor 79,117,412 > 5M; c2/itTerm keeps max(Rb, B)/16 one-scan floor (later iterations scan a suffix of the priced starts)',
+          ...out,
+        };
+        const loads = acLoads('ac3-blocker', [
+          'local big = string.rep("(", 1400) .. string.rep("c", 900000) .. string.rep(")", 1400)',
+          'local pat = "%b()z"',
+        ], true, true);
+        result.scenarios.ac3_blocker_gate_load = {
+          probe: 'top-level find/match/gsub/gmatch-first of %b()z over "(" x1400 c^900000 ")" x1400 (load 50M/500 ms)',
+          charge: 'no gate item: F = nEff = 902,800; B = 902,800; floor 902,800^2/16 = 50,940,490,000 >> 50M (old total 6,376,794 fit: literal 5,416,800, run term 1,964,202)',
+          loads,
+        };
+      }
+
+      // ac4: scaled FITTING, frame + load (calibration pin for
+      // F * B/16: the floor dominates the charge and the matcher
+      // really rescans the span at every start, so zero quota
+      // errors is the deadline proof via the forced
+      // post-delegation clock read; sized to ~52% of each budget
+      // so the real per-start rescan work (~26 ms/frame measured)
+      // keeps deadline margin under machine load).
+      {
+        const out = acFrame('ac4', [
+          'big = string.rep("a(", 75) .. string.rep("c", 450000) .. string.rep(")", 75)',
+          'pat = "a%b()z"',
+        ]);
+        acFitting('ac4', out);
+        result.scenarios.ac4_starts_scaled_frame = {
+          probe: 'rotate find/match/gsub of a%b()z over ("a(" x75) c^450000 (")" x75), DEFAULT quota',
+          charge: 'F = 75; B = 450,224; floor 75 x 450,224/16 = 2,110,500; total 2,589,761 of 5M (base 28,140 + analysis 896 + scan 450,225 + floor)',
+          ...out,
+        };
+        const loads = acLoads('ac4', [
+          'local big = string.rep("a(", 550) .. string.rep("c", 750000) .. string.rep(")", 550)',
+          'local pat = "a%b()z"',
+        ], false, false);
+        result.scenarios.ac4_starts_scaled_load = {
+          probe: 'top-level find/match/gsub of a%b()z over ("a(" x550) c^750000 (")" x550) (load 50M/500 ms)',
+          charge: 'F = 550; B = 751,649; floor 550 x 751,649/16 = 25,837,934; total 26,637,459 of 50M',
+          loads,
+        };
+      }
+
+      // ac5: gmatch small-block fidelity at scale — repeated
+      // small balanced blocks keep B at the 42-byte block span,
+      // so the floor stays proportional to the block, not the
+      // subject: gate-pattern blocks and pure-%b blocks (the
+      // blocker-gate F = nEff case) both iterate exact in one
+      // frame at DEFAULT quota.
+      {
+        restartWith([
+          'big = string.rep("a(" .. string.rep("c", 40) .. ")z", 5000)',
+          'ac5_count = 0',
+          'ac5_total = 0',
+          'callbacks:add("frame", function()',
+          '  for m in big:gmatch("a%b()z") do',
+          '    ac5_count = ac5_count + 1',
+          '    ac5_total = ac5_total + #m',
+          '  end',
+          '  ac5_ran = (ac5_ran or 0) + 1',
+          'end)',
+        ].join('\n'));
+        const q0 = stat(STAT.QUOTA_ERROR_COUNT);
+        const e0 = stat(STAT.ERROR_COUNT);
+        const ms1 = runFrames(1);
+        const fit = {
+          ran: readGlobal('ac5_ran'),
+          count: readGlobal('ac5_count'),
+          total: readGlobal('ac5_total'),
+          quotaErrors: stat(STAT.QUOTA_ERROR_COUNT) - q0,
+          errors: stat(STAT.ERROR_COUNT) - e0,
+          ms1,
+        };
+        expect(fit.ran === 1 && fit.count === 5000 && fit.total === 220000,
+          'scenario ac5: 5000 exact gmatch blocks of 44 bytes', fit);
+        expect(fit.quotaErrors === 0 && fit.errors === 0,
+          'scenario ac5: small-block gmatch must fit budget AND deadline', fit);
+        result.scenarios.ac5_gmatch_small_blocks = {
+          probe: 'gmatch a%b()z over 5000x a(c^40)z in one frame, DEFAULT quota',
+          charge: 'F = 5000; B = 42 (block span, subject 220,000); floor 5000 x 42/16 = 13,125; c1 term max(run 30,000, literal 35,000, floor) = 35,000; c2 = 4 + 42/16 = 6 per later iteration',
+          ...fit,
+        };
+        restartWith([
+          'big = string.rep("(" .. string.rep("c", 40) .. ")", 5000)',
+          'ac5_count = 0',
+          'ac5_total = 0',
+          'callbacks:add("frame", function()',
+          '  for m in big:gmatch("%b()") do',
+          '    ac5_count = ac5_count + 1',
+          '    ac5_total = ac5_total + #m',
+          '  end',
+          '  ac5_ran = (ac5_ran or 0) + 1',
+          'end)',
+        ].join('\n'));
+        const q1 = stat(STAT.QUOTA_ERROR_COUNT);
+        const e1 = stat(STAT.ERROR_COUNT);
+        const ms2 = runFrames(1);
+        const fit2 = {
+          ran: readGlobal('ac5_ran'),
+          count: readGlobal('ac5_count'),
+          total: readGlobal('ac5_total'),
+          quotaErrors: stat(STAT.QUOTA_ERROR_COUNT) - q1,
+          errors: stat(STAT.ERROR_COUNT) - e1,
+          ms1: ms2,
+        };
+        expect(fit2.ran === 1 && fit2.count === 5000 && fit2.total === 210000,
+          'scenario ac5-pure: 5000 exact pure-%b gmatch blocks of 42 bytes', fit2);
+        expect(fit2.quotaErrors === 0 && fit2.errors === 0,
+          'scenario ac5-pure: pure-%b small-block gmatch must fit budget AND deadline', fit2);
+        result.scenarios.ac5_gmatch_pure_small_blocks = {
+          probe: 'gmatch %b() over 5000x (c^40) in one frame, DEFAULT quota',
+          charge: 'no gate: F = nEff = 210,000; B = 42; c1 floor 210,000 x 42/16 = 551,250; c2 = 6 per later iteration',
+          ...fit2,
+        };
+      }
+
+      // ac6: legitimate starts+%b fidelity (frame callback,
+      // exact results, zero errors) — anchored and single-start
+      // %b over one huge span (no starts floor / F = 1), repeated
+      // small blocks, capture-%b backreference, open==close,
+      // no-open nil, nested, multiple pairs, frontier+gate.
+      {
+        const rc = restart([
+          'ac6_checks = 0',
+          'ac6_failed = 0',
+          'local function ok(cond)',
+          '  ac6_checks = ac6_checks + 1',
+          '  if not cond then ac6_failed = ac6_failed + 1 end',
+          'end',
+          'local function run()',
+          '  do',
+          '    local s = "a(" .. string.rep("c", 400000) .. ")z"',
+          '    local f1, f2 = s:find("^a%b()z")',
+          '    ok(f1 == 1 and f2 == 400004)',
+          '  end',
+          '  do',
+          '    local s = "a(" .. string.rep("c", 400000) .. ")z"',
+          '    local f1, f2 = s:find("a%b()z")',
+          '    ok(f1 == 1 and f2 == 400004)',
+          '  end',
+          '  do',
+          '    local s = string.rep("a(" .. string.rep("c", 40) .. ")z", 100)',
+          '    local f1, f2 = s:find("a%b()z")',
+          '    ok(f1 == 1 and f2 == 44)',
+          '    local g, n = string.gsub(s, "a%b()z", "x")',
+          '    ok(n == 100 and #g == 100)',
+          '  end',
+          '  do',
+          '    local s = string.rep("(" .. string.rep("c", 40) .. ")z", 100)',
+          '    local f1, f2 = s:find("%b()z")',
+          '    ok(f1 == 1 and f2 == 43)',
+          '  end',
+          '  do',
+          '    local blk = "(" .. string.rep("c", 40) .. ")"',
+          '    local s = "a" .. blk .. blk .. "z"',
+          '    local f1, f2 = s:find("a(%b())%1z")',
+          '    ok(f1 == 1 and f2 == 86)',
+          '  end',
+          '  do',
+          '    local s = "aa" .. string.rep("c", 40) .. "az"',
+          '    local f1, f2 = s:find("a%baaz")',
+          '    ok(f1 == 1 and f2 == 44)',
+          '  end',
+          '  do',
+          '    ok(string.rep("a", 1000):find("a%b()z") == nil)',
+          '  end',
+          '  do',
+          '    local f1, f2 = ("a((x)(y))z"):find("a%b()z")',
+          '    ok(f1 == 1 and f2 == 10)',
+          '  end',
+          '  do',
+          '    local f1, f2 = ("a(x)[y]z"):find("a%b()%b[]z")',
+          '    ok(f1 == 1 and f2 == 8)',
+          '  end',
+          '  do',
+          '    local cap = ("a(hello)z"):match("a(%b())z")',
+          '    ok(cap == "(hello)")',
+          '  end',
+          '  do',
+          '    local f1, f2 = (" a(x)z"):find("%f[%a]a%b()z")',
+          '    ok(f1 == 2 and f2 == 6)',
+          '  end',
+          'end',
+          'callbacks:add("frame", function() run() ac6_ran = (ac6_ran or 0) + 1 end)',
+        ].join('\n'));
+        expect(rc === 0, 'scenario ac6: the fidelity script should load', { rc });
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        runFrames(1);
+        const checks = readGlobal('ac6_checks');
+        const failed = readGlobal('ac6_failed');
+        const ran = readGlobal('ac6_ran');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const errors = stat(STAT.ERROR_COUNT) - errBefore;
+        expect(ran === 1, 'scenario ac6: the fidelity frame callback must run', { ran });
+        expect(failed === 0 && checks === 12,
+          'scenario ac6: every FIX11 fidelity check must pass exactly (12 ok() calls)',
+          { checks, failed });
+        expect(quotaErrors === 0 && errors === 0,
+          'scenario ac6: legitimate shapes must record zero errors of any kind',
+          { quotaErrors, errors });
+        result.scenarios.ac6_legit_fidelity = {
+          ran: 'frame callback, 1 frame, DEFAULT quota',
+          checks, failed, quotaErrorCount: quotaErrors, errorCount: errors,
+        };
+      }
+    }
+
+    result.asserts = 'all scenarios a-ac passed';
     return result;
   } finally {
     if (watchdog) clearTimeout(watchdog);

@@ -857,13 +857,42 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * ^a*a*%b() over a^10 '(' c^40 ')' plus 100,000 trailing bytes has
  * B = 42 and passes exactly (nEff - firstOpen would reject it), and
  * a gmatch over repeated small balanced blocks keeps B at the block
- * span. The literal term stays F * W (F already counts candidate
- * starts; F * B would double-count the start dimension the balance
- * run term prices and reject legitimate unanchored %b), and a B/16
- * linear floor (one scan, /16 like the other linear terms) applies
- * after the product/max, never multiplied by it. The gmatch
- * per-iteration term carries the same max(W, B) product factor, with
- * its balance floor max(Rb, B)/16 applied after the product. Audit
+ * span. The literal term stays F * W, and a B/16 linear floor (one
+ * scan, /16 like the other linear terms) applies after the
+ * product/max, never multiplied by it. The gmatch per-iteration
+ * term carries the same max(W, B) product factor, with its balance
+ * floor max(Rb, B)/16 applied after the product. FIX11: FIX10
+ * claimed the balance run term already prices the candidate-start
+ * dimension, so F * B would double-count — false when no segment
+ * exists and the open runs are broken by the gate byte: a%b()z over
+ * ("a(" x1400) c^900000 (")" x1400) charged 1,947,910 total (the
+ * run term sees 1400 isolated '(' runs and one 1400-long ')' run,
+ * binomial(1402,2) = 982,101; the literal term F * W = 9,800; the
+ * B/16 floor one scan) fitting both budgets, while each of the
+ * 1400 candidate starts rescanned a ~904,199-byte span — 813 ms
+ * per frame, 818 ms at load, 812 ms for a gmatch first iteration,
+ * measured pre-FIX11 on this machine. Whenever every start is
+ * tried (startsFactor: unanchored find/match/gsub, always gmatch)
+ * and the pattern has a %b item a start can reach, a starts floor
+ * F * B/16 now applies after the product/literal max (F the same
+ * candidate-start count the literal term uses — gate-charset count,
+ * or nEff when a blocker/no gate leaves every start a candidate;
+ * /16 like the other linear scan terms, never multiplied by the
+ * segment product): 1400 x 904,199/16 = 79,117,412 on the probe,
+ * rejected in the precharge at both budgets. Anchored patterns try
+ * one start and keep the B/16 floor only. Audits: gmatch carries
+ * the floor in c1 (the first iteration of every invocation pays
+ * it, and the starts a later iteration scans are a suffix of the
+ * starts c1 already priced — iterator positions only advance, so
+ * the per-iteration c2 keeps its one-scan max(Rb, B)/16 floor);
+ * small balanced blocks keep B at the block span, so repeated
+ * a(c^40)z / (c^40) blocks pay a floor proportional to the block,
+ * not the subject (proof ac5/ac6); a capture-%b backreference
+ * re-compares at most B further bytes per start, memcmp-cheap
+ * against the matchbalance loop the /16 prices; sequential %b
+ * items' successful spans within one attempt are disjoint and a
+ * failing scan ends the attempt, so one B per start is the right
+ * dimension (many-item patterns still pay F * W). Audit
  * (capture-%b + backreference): a backreference to a capture
  * containing %b re-compares up to the capture length, whose
  * invisible part is bounded by B (W already adds the capture's
@@ -2667,12 +2696,55 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 	 * calibrated on — proof ab4/ab6 pin the fitting and contained
 	 * sides). After the product and the literal max, a B/16 linear
 	 * floor prices one bare balance scan (anchored ^%b()z, a pure
-	 * %b gmatch iteration) without multiplying it. */
+	 * %b gmatch iteration) without multiplying it.
+	 *
+	 * FIX11: that B/16 floor prices ONE scan, but with no dangerous
+	 * segment every candidate start can rescan the same span — the
+	 * FIX10 claim that the balance run term prices the start dimension
+	 * fails when the gate byte breaks the open runs: a%b()z over
+	 * ("a(" x1400) c^900000 (")" x1400) charged 1,947,910 total
+	 * (balance run term 986,301 — 1400 isolated '(' runs plus
+	 * binomial(1402,2) for the ')' run; literal F * W = 9,800; B/16
+	 * one scan; base/analysis/scan charge the rest), fitting the 5M
+	 * frame and 50M load budgets, while the 1400 starts each rescanned
+	 * a ~904,199-byte span: 813 ms/frame, 818 ms at load, 812 ms for
+	 * a gmatch first iteration (measured pre-FIX11). So when
+	 * startsFactor holds and a %b item is reachable from a candidate
+	 * start, a starts floor F * B/16 applies after the product and
+	 * the literal max — F exactly the literal term's candidate-start
+	 * count (gate-charset count, capped the same way: an over-cap
+	 * count already saturates the literal term, so the floor never
+	 * needs the uncapped value; nEff when a blocker or no gate item
+	 * leaves every start a candidate), /16 like the other linear
+	 * scan terms, never multiplied by the segment product (the max
+	 * composition undercounts segment+starts work by at most the
+	 * /16-calibrated share). Probe: 1400 x 904,199/16 = 79,117,412,
+	 * rejected pre-delegation at both budgets. Anchored patterns
+	 * (startsFactor false) try one start and keep B/16 only; a gate
+	 * byte absent from the subject gives F = 0 and no start reaches
+	 * the %b item. Gmatch audit: the floor lands in firstTerm/c1,
+	 * paid by the first iteration of every invocation; later
+	 * iterations scan starts from an advanced iterator position — a
+	 * suffix of the starts c1 priced, never a rescan of earlier
+	 * starts — so itTerm/c2 keeps the one-scan max(Rb, B)/16 floor.
+	 * Small-block fidelity: B is the exact block span, so repeated
+	 * small blocks pay F * blockSpan/16 (proof ac5: 5000 x a(c^40)z
+	 * gmatch and 5000 x (c^40) pure-%b gmatch exact in one frame),
+	 * and an anchored or single-start %b over one huge span still
+	 * passes exactly (ac6). Capture-%b + backreference: the compare
+	 * adds at most B memcmp bytes per start beyond the priced scan;
+	 * sequential %b items consume disjoint spans within an attempt
+	 * (a failing scan ends it), so one B per start stands, with
+	 * F * W pricing many-item patterns. */
 	uint64_t width = (uint64_t) plenEff;
 	if (hasBackref && n) {
 		width = _luaQExpandedWidth(items, n, plenEff);
 	}
 	if (!saturated && !scanTrip && !(ninst == 0 && candOverflow)) {
+		/* FIX11: candidate starts for the starts x B floor below —
+		 * the literal term's F (gate count, or nEff with no gate);
+		 * 0 when anchored (one start, B/16 floor only) */
+		uint64_t starts = 0;
 		if (ninst > 0 || suffixCand) {
 			/* FIX9 partitions x attempt width, FIX10 widened to
 			 * max(W, balanceScanWidth) (see above); the gmatch
@@ -2690,6 +2762,7 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 				bool over;
 				uint64_t f = _luaQCountInSet(items[gateIdx].bits, subject, nEff, fcap, &over);
 				uint64_t t = over ? _LUAQ_TERM_SAT : f * width;
+				starts = f; /* exact unless over (literal already saturated) */
 				if (t > firstTerm) {
 					firstTerm = t;
 				}
@@ -2699,6 +2772,7 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 				 * callers cap the subject, this is belt and braces) */
 				uint64_t t = (uint64_t) nEff > _LUAQ_TERM_SAT / width ?
 					_LUAQ_TERM_SAT : (uint64_t) nEff * width;
+				starts = (uint64_t) nEff;
 				if (t > firstTerm) {
 					firstTerm = t;
 				}
@@ -2718,6 +2792,21 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 		 * inert there. */
 		if (balanceWidth / 16 > firstTerm) {
 			firstTerm = balanceWidth / 16;
+		}
+		/* FIX11 starts x balance-scan floor: with no segment (or
+		 * beside one), every candidate start can rescan up to B
+		 * content bytes — F * B/16, /16 like the other linear
+		 * scan terms, after the product/literal max and never
+		 * multiplied by it. balanceWidth is 0 without %b (or on
+		 * the saturated branches), starts is 0 when anchored, so
+		 * both keep their FIX10 charges exactly. Gmatch pays this
+		 * in c1/firstTerm; itTerm/c2 keeps its one-scan floor
+		 * (later iterations scan a suffix of the priced starts). */
+		if (startsFactor && balanceWidth) {
+			uint64_t t = _luaQMulSat(starts, balanceWidth) / 16;
+			if (t > firstTerm) {
+				firstTerm = t;
+			}
 		}
 		if (balanceIterFloor > itTerm) {
 			itTerm = balanceIterFloor;

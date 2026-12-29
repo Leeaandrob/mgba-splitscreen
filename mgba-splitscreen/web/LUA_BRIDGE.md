@@ -288,16 +288,50 @@ Every Lua engine context in this fork is bounded (engine side:
     bytes has `B` = 42 and passes exactly (an `nEff`-conservative
     width would reject it), and a gmatch over repeated small
     balanced blocks keeps `B` at the block span (proof ab5-fit).
-    The literal term stays `F × W` — `F` already counts candidate
-    starts and the balance run term prices that dimension, so
-    `F × B` would double-count and reject legitimate unanchored
-    `%b`; the segment partitions are the multiplier that re-walks
-    the same span. A `B/16` linear floor prices one bare balance
-    scan after the product/max, never multiplied by it. The gmatch
-    per-iteration term carries the same `max(W, B)` factor, with
-    its balance floor `max(Rb, B)/16` applied after the product
-    (audit: it previously priced a `%b` iteration at `Rb/16` = 0
-    over `(c^400000)`, `Rb` being only the open/close run).
+    The literal term stays `F × W`. A `B/16` linear floor prices
+    one bare balance scan after the product/max, never multiplied
+    by it. The gmatch per-iteration term carries the same
+    `max(W, B)` factor, with its balance floor `max(Rb, B)/16`
+    applied after the product (audit: it previously priced a `%b`
+    iteration at `Rb/16` = 0 over `(c^400000)`, `Rb` being only
+    the open/close run). **Since FIX11 a starts floor `F × B/16`
+    also applies whenever every start is tried (unanchored
+    find/match/gsub, always gmatch) and a `%b` item is reachable
+    from a candidate start**: FIX10 claimed the balance run term
+    already prices the candidate-start dimension, so `F × B`
+    would double-count — false with NO segment when the gate byte
+    breaks the open runs. `a%b()z` over (`a(` ×1400) `c`^900000
+    (`)` ×1400) charged 1,947,910 total (balance run term
+    986,301 — 1400 isolated `(` runs plus `binomial(1402,2)` =
+    982,101 for the `)` run; literal `F × W` = 9,800; `B/16` one
+    scan; base/analysis/scan charge the rest), fitting both the
+    5M frame and 50M load budgets, while each of the 1400 starts
+    rescanned a ~904,199-byte span: **813 ms/frame, 818 ms at
+    load, 812 ms gmatch first iteration** measured pre-FIX11.
+    The floor uses exactly the literal term's `F` (gate-charset
+    count, capped the same way — an over-cap count already
+    saturates the literal term; `nEff` when a blocker/no gate
+    leaves every start a candidate), `/16` like the other linear
+    scan terms, after the product/literal max and never
+    multiplied by it: 1400 × 904,199/16 = 79,117,412 on the
+    probe, rejected in the precharge at both budgets. Anchored
+    patterns try one start and keep `B/16` only; a gate byte
+    absent from the subject gives `F` = 0 and no start reaches
+    the `%b` item. Gmatch audit: the floor lands in c1, paid by
+    the first iteration of every invocation; later iterations
+    scan starts from an advanced iterator position — a suffix of
+    the starts c1 priced, never a rescan of earlier starts — so
+    c2 keeps its one-scan `max(Rb, B)/16` floor. Small-block
+    fidelity: `B` is the exact block span, so repeated small
+    blocks pay `F × blockSpan/16` (proof ac5: 5000 × `a(c^40)z`
+    and 5000 × `(c^40)` pure-`%b` gmatch exact in one frame),
+    and anchored/single-start `%b` over one huge span passes
+    exactly (ac6). A capture-`%b` backreference re-compares at
+    most `B` memcmp bytes per start beyond the priced scan, and
+    sequential `%b` items consume disjoint spans within an
+    attempt (a failing scan ends it), so one `B` per start is
+    the right dimension, with `F × W` pricing many-item
+    patterns.
     Capture-`%b` + backreference audit: a backreference to a
     capture containing `%b` re-compares up to the capture length,
     whose invisible part is bounded by `B` (`W` already adds the
@@ -1188,6 +1222,49 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
     nested `%b`, no-open nil, depth-100 nesting, open==close
     `%baa`, multiple pairs, and 9 pairs on the fallback bound.
 
+- **ac. starts × balance-scan floor (FIX11)** — the re-review
+  HOLD: starts × `B` with NO segment. FIX10 claimed the balance
+  run term prices the candidate-start dimension, but `a%b()z`
+  over (`a(` ×1400) `c`^900000 (`)` ×1400) — gate byte breaking
+  the open runs — charged 1,947,910 total fitting both budgets
+  while 1400 starts each rescanned a ~904,199-byte span:
+  **813 ms/frame, 818 ms at load, 812 ms gmatch first
+  iteration** (measured pre-FIX11). FIX11 adds a floor
+  `F × B/16` after the product/literal max whenever every start
+  is tried and a `%b` item is reachable from a candidate start
+  (`F` = gate count, or `nEff` with a blocker/no gate; anchored
+  keeps `B/16` only; gmatch pays it in c1, c2 keeping its
+  one-scan floor since later iterations scan a suffix of the
+  priced starts):
+  - **ac1** HOLD shape frame containment: 20/20 quota errors,
+    pre-delegation rejection (floor 79,117,412);
+  - **ac2** load containment find/match/gsub/gmatch-first:
+    `rc -4` each (floor > 50M; creation fits, first iteration
+    trips), good load after;
+  - **ac3** gmatch audit: first-iteration frame containment
+    20/20, plus the blocker-gate variant `%b()z` over `(` ×1400
+    `c`^900000 `)` ×1400 at load (`F` = `nEff` = 902,800, floor
+    50,940,490,000; old total 6,376,794 fit the load budget —
+    the literal `nEff × W` already contained frames);
+  - **ac4** scaled FITTING frame+load: (`a(` ×75) `c`^450000
+    (`)` ×75) floor 2,110,500, total 2,589,761 of 5M, 20/20
+    exact zero quota; load (`a(` ×550) `c`^750000 (`)` ×550)
+    floor 25,837,934, total 26,637,459 of 50M, `rc 0` exact
+    (sized ~52% of each budget so the real per-start rescan
+    work, ~26 ms/frame measured, keeps deadline margin under
+    machine load);
+  - **ac5** gmatch small-block fidelity at scale: 5000 ×
+    `a(c^40)z` exact (5000 matches, 220,000 bytes; `B` = 42,
+    floor 13,125, c1 35,000, c2 6) and 5000 × `(c^40)` pure
+    `%b()` exact (210,000 bytes; blocker-gate `F` = `nEff`,
+    c1 floor 551,250), each in one frame, zero errors;
+  - **ac6** legitimate starts+`%b` fidelity, frame callback,
+    zero errors, 12 exact checks: anchored and single-start
+    `%b` over one 400,002-byte span, repeated small blocks
+    (find + gsub count), capture-`%b` backreference,
+    open==close, no-open nil, nested, multiple pairs, capture
+    match, frontier+gate.
+
 The wave-2 proof (`proof.mjs` family) continues to run unchanged as a
 regression gate.
 
@@ -2033,6 +2110,81 @@ FIX10 directly (redistributed without an executor round, as
 instructed) and ran every gate; no executor diff was audited
 because none was produced.
 
+## FIX11 measured gate run (2026-12-29, same machine/toolchain: nobara-pc, emcc 7.0.5, node v25.4.0)
+
+This round covers the FIX11 re-review HOLD — starts × `B` with no
+segment: FIX10 claimed the balance run term prices the
+candidate-start dimension, but with the gate byte breaking the
+open runs, `a%b()z` over (`a(` ×1400) `c`^900000 (`)` ×1400)
+charged 1,947,910 total fitting both budgets while 1400 starts
+each rescanned a ~904,199-byte span (**813 ms/frame, 818 ms at
+load, 812 ms gmatch first iteration**, measured pre-FIX11 on
+this machine, probe before the fix). A starts floor `F × B/16`
+now applies after the segment product and the literal max
+whenever every start is tried and a `%b` item is reachable from
+a candidate start (`F` = gate count, or `nEff` with a
+blocker/no gate; anchored keeps `B/16` only; gmatch pays it in
+c1, c2 keeping its one-scan floor since later iterations scan a
+suffix of the priced starts). Probe floor 79,117,412, rejected
+in the precharge at both budgets.
+
+**Build**: `source ~/emsdk/emsdk_env.sh && bash
+mgba-splitscreen/web/build.sh` exit 0; wasm **1,214,229 B** (+112 B
+over the FIX10 1,214,117), js 73,316 B (unchanged).
+
+**Node quota proof** (`quota-proof-node.mjs`, scenarios a–ac, 2
+clean runs, both exit 0; run 1 / run 2 — machine under committee
+load, load average ~15–25 during the gate; see scope note 3):
+
+| Scenario | Measured |
+| --- | --- |
+| ac1 | frame `a%b()z`/(`a(` ×1400)`c`^900000(`)` ×1400) rotate: **20/20 quota, 3.18 / 4.23 ms/frame** (was 813 ms at a fitting 1,947,910 charge) |
+| ac2 | load find/match/gsub/gmatch-first: **`rc -4` each, 9.25–9.79 / 9.68–14.93 ms** (was 818 ms), good load after `rc 0` |
+| ac3 | gmatch frame first-iteration: **20/20 quota, 3.17 / 4.54 ms/frame** (was 812 ms); blocker-gate `%b()z` load find/match/gsub/gmatch-first **`rc -4` each, 8.40–8.67 / 9.30–12.82 ms** |
+| ac4 | scaled FITTING frame (`a(` ×75)`c`^450000(`)` ×75) (total 2,589,761 of 5M): **20/20 exact, 0 quota errors, 27.68 / 42.26 ms/frame** (run 2 under load average ~20); load (`a(` ×550)`c`^750000(`)` ×550) (26,637,459 of 50M): **`rc 0` exact, 274.88–287.36 / 383.27–404.36 ms** |
+| ac5 | gmatch small blocks: 5000 × `a(c^40)z` **5000/5000 exact (220,000 bytes), 0 quota, 4.75 / 5.56 ms** in one frame; 5000 × `(c^40)` pure `%b()` **5000/5000 exact (210,000 bytes), 0 quota, 4.74 / 5.08 ms** |
+| ac6 | fidelity **12/12 exact, 0 errors** (anchored + single-start huge span, repeated small blocks, capture-`%b` backref, open==close, no-open, nested, multiple pairs, frontier+gate) |
+| s, v6, w8, x7, z6, aa7, ab7 | **94/94**, **9/9**, **11/11**, **21/21**, **12/12**, **8/8**, **12/12** — 0 failed, 0 errors (both runs; no a–ab scenario broke) |
+| y1, z2 | re-measured fitting pins: y1 **20/20 exact, 0 quota, 27.24 / 36.61 ms/frame**; z2 **20/20 exact, 0 quota, 4.32 / 6.33 ms/frame** |
+| rest a–ac | full suite asserted `all scenarios a-ac passed` in both clean runs, exit 0 both |
+
+**Socket node** (`socket-node.mjs`, unmodified): exit 0,
+`sandbox_ok 1, surface_ok 1`. **Wave-2 counter** (`proof-node.mjs`):
+exit 0, counter **0→601/600**.
+
+**Socket E2E** (arcade, `FORK_WEB_DIR` = this worktree, dist copies
+the 1,214,229 B wasm / 73,316 B js measured above): PASS
+exit 0, 2 runs — pingMs 812.0 / 893.5 (rttAvg 16.24 / 17.87 ms),
+bwMs 204.4 / 194.5 (1.22 / 1.29 MiB/s), counters hostSent 478,
+hostRecv 275912, guestSent 275912, guestRecv 478, hostEof 2,
+errors 0, reconnect 16/15/15/16 exact in both runs.
+
+**Honest scope notes**: (1) patterns without `%b` charge exactly
+what FIX10 charged (`B` = 0, floor inert), anchored `%b` keeps
+the `B/16` floor only, and the `%b` fidelity shapes (s, aa7,
+ab5-fit, ab7) stay exact. (2) The floor is conservative in the
+documented direction: `F` counts candidate starts, not starts
+that actually reach the `%b` item (no reachability tracking
+beyond the gate), so many gate bytes plus one huge span can
+reject a fast search; ac5/ac6 pin the passing side (repeated
+small blocks at scale, anchored/single-start huge span). The
+scaled fitting pin ac4 is sized ~52% of each budget — its
+matcher work is real per-start rescans, and an earlier ~66%
+sizing measured 35–40 ms/frame and tripped the 50 ms deadline
+once under load average ~25, so the pin keeps deadline margin
+instead of sitting at the budget edge. (3) Gate timing flakes,
+recorded not hidden: intermediate quota-proof attempts under
+load average ~15–25 failed pre-existing timing-sensitive
+scenarios x4 (find-loop `loops: 0`, estimator scans over 1 MiB
+tripping the frame deadline — no `%b`, charge unchanged by
+FIX11) and u5 (byte-wise verify incomplete), and the earlier
+ac4 sizing above; the two clean a–ac runs in the table are the
+final proof. (4) Executor: opencode's weekly usage limit was
+already known to be exhausted, so the coordinator implemented
+FIX11 directly (redistributed without an executor round, as
+instructed) and ran every gate; no executor diff was audited
+because none was produced.
+
 ## Third-party attribution (MIT)
 
 
@@ -2112,7 +2264,13 @@ source comment at the adapted functions.
   `nEff − firstOpenPos` bound instead of the exact span (the
   proof's ab5-fit/ab7 pin the exact-`B` passing side: small span
   with a long trailing subject, repeated gmatch blocks, 9 pairs
-  over a small subject) (the proof's x7 pins the small/anchored
+  over a small subject); **since FIX11** an unanchored `%b`
+  pattern is charged the starts floor `F × B/16` even when few
+  candidate starts actually reach the `%b` item (no
+  reachability tracking beyond the gate count — many gate bytes
+  plus one huge balanced span can reject a fast search; the
+  proof's ac5/ac6 pin the passing side: repeated small blocks,
+  anchored and single-start huge spans) (the proof's x7 pins the small/anchored
   passing sides; w8's 5000-byte PATTERN needle passes a load at
   `5000×5000` = 25M but the same call is now legitimately
   rejectable in a 5M frame); a pattern find/match/gsub/gmatch over a

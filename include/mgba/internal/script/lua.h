@@ -80,10 +80,23 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    term's open/close runs: ^a*a*%b()z over a^450 '(' c^400000 ')'
  *    fit the frame budget and ran 119 ms/frame (count-3 segment
  *    484 ms, load-scaled 823 ms, gmatch first iteration 492 ms).
- *    The literal term stays F * W (F already counts starts) and a
- *    B/16 linear floor prices one bare balance scan after the
- *    product; the gmatch per-iteration term carries the same
- *    max(W, B) factor with a max(Rb, B)/16 balance floor. Subject scans are cached per distinct
+ *    The literal term stays F * W and a B/16 linear floor prices
+ *    one bare balance scan after the product; the gmatch
+ *    per-iteration term carries the same max(W, B) factor with a
+ *    max(Rb, B)/16 balance floor. Since FIX11 a starts floor
+ *    F * B/16 also applies whenever every start is tried and a %b
+ *    item is reachable from a candidate start: FIX10 claimed the
+ *    balance run term prices the start dimension, but with no
+ *    segment and the gate byte breaking the open runs, a%b()z over
+ *    ("a(" x1400) c^900000 (")" x1400) charged 1,947,910 total
+ *    fitting both budgets while 1400 starts each rescanned a
+ *    ~904,199-byte span (813 ms/frame, 818 ms at load, 812 ms
+ *    gmatch first iteration, measured pre-FIX11); the floor charges
+ *    1400 x 904,199/16 = 79,117,412 and rejects pre-delegation.
+ *    Anchored patterns keep B/16 only; gmatch pays the floor in
+ *    c1 (later iterations scan a suffix of the priced starts, so
+ *    c2 keeps its one-scan floor); repeated small balanced blocks
+ *    keep B at the block span and pass exactly. Subject scans are cached per distinct
  *    (bitmap, count) shape (at most 8; the 9th saturates) and the
  *    instance list is capped (1024; beyond saturates) — a conservative
  *    worst case, so some fast
