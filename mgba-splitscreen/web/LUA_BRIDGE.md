@@ -125,7 +125,11 @@ Every Lua engine context in this fork is bounded (engine side:
   since the last read (pre-armed at every external entry, so the first
   checkpoint of an invocation always reads; measured rationale and the
   bounded residual overshoot are documented under the wall-clock bullet
-  and the residual list) — and delegates untouched for non-estimable
+  and the residual list) — **except the pattern wrappers since FIX4:
+  `string.find`/`match`/`gmatch`/`gsub` and the gmatch iterator force a
+  real clock read in their POST-delegation checkpoint** (defense in
+  depth for the one C call no other checkpoint can see mid-flight; see
+  the wall-clock bullet) — and delegates untouched for non-estimable
   argument shapes so the original's own error text surfaces:
   - `collectgarbage` (`'collect'`/`'step'`: live-heap-bytes/16 — a full GC
     traces the whole live heap); `string.rep` (estimated result size/16;
@@ -141,18 +145,47 @@ Every Lua engine context in this fork is bounded (engine side:
     the `init` offset, mirroring Lua's posrelat; gsub/gmatch use the whole
     subject) plus a backtracking term computed by parsing the pattern into
     items (literal/`.`/`%class`/`[set]` single-char matchers with optional
-    `* + - ?` quantifiers, `%bxy`, `%f[set]`, `%1`–`%9`, captures, `$`):
-    a segment analysis tracks, for every byte, the run of consecutive
-    quantified items that can all consume it; when the run's last
-    quantified item is followed by a mandatory item (the *failing suffix*),
-    the worst case is `binomial(R+E, E)` summed over every subject run `R`
-    of the segment's common bytes (many medium runs backtrack as surely as
-    one long run), with sequential dangerous segments multiplying each
-    other's terms (`a*a*cb*b*d` partitions both runs) — the partitions of
-    a run among its `E` backtracking choices (`E` = the quantified-item
-    count, +1 when every start position is tried — unanchored
-    find/match/gsub, always for gmatch — and +1 again when a backreference
-    multiplies the attempts).
+    `* + - ?` quantifiers, `%bxy`, `%f[set]`, `%1`–`%9`, captures, `$`).
+    **Since FIX4 the segment analysis registers dangerous-segment
+    INSTANCES with multiplicity**: for every byte it tracks the run of
+    consecutive quantified items that can all consume it, and every time
+    such a run is *closed* by a failing suffix — a mandatory item or `+`
+    that cannot consume the byte, `%b`, a backreference, `$`, or the
+    end-of-pattern flush when a mandatory item still follows the run's
+    last quantified item — the closing registers one instance (a
+    snapshot of the run's intersection bitmap and quantified-item
+    count; several bytes of the SAME segment closing together dedup
+    into one instance, keeping the strongest count — `[ab]*[ab]*c` is
+    1, not 2). **Closings do not deduplicate across events**: a
+    repeated `(a*a*c)` registers one instance per repetition, because
+    each repetition's failing suffix enumerates its own partition tree
+    (the FIX4 re-review probe `^(a*a*c)^5a*a*d` over `(a^12c)^5a^12b`
+    ran 544 ms per call, 4.1 s unanchored, at zero charge: six
+    identical sequential segments collapsed into one ~546-attempt
+    candidate). The term: one cached subject scan per distinct
+    `(bitmap, count)` shape computes `runSum` — the sum over every
+    subject run `R` of the segment's common bytes of `binomial(R+E, E)`
+    (many medium runs backtrack as surely as one long run; `E` = the
+    quantified-item count, +1 when every start position is tried —
+    unanchored find/match/gsub, always for gmatch — and +1 again when
+    a backreference multiplies the attempts) — and `maxRun`; the term
+    is the **largest instance's runSum multiplied by
+    `binomial(maxRun+count, count)` for every other instance**
+    (`a*a*cb*b*d` partitions both runs; the gmatch per-iteration term
+    multiplies that factor over all instances — one start's
+    backtracking). Why the run-sum carries the starts/backref factors
+    once and each further segment only its per-run partition count:
+    summing `binomial(runRest+E, E)` over the starts inside a run is
+    exactly that run's run-sum term (hockey stick), so one segment's
+    run-sum fully accounts the start dimension while each additional
+    sequential segment contributes its own partitions — multiplying
+    full run-sums per instance would cube legitimate repeated-segment
+    patterns over many-run subjects (a date pattern over a large
+    text). Single-instance patterns keep exactly the previous model's
+    term. Estimator cost is bounded: at most 8 distinct dangerous
+    shapes are scanned (a 9th saturates, conservatively), repeated
+    identical instances hit the cache (no rescans), and the instance
+    list is capped at 1024 (beyond saturates).
     Calibrated against native Lua: anchored `a*a*c` over an `'a'` run of
     4000 makes ~`binomial(4002,2)` = 8M attempts (~45 ms native), so the
     default 5M budget rejects `R > ~3162` before delegating; the
@@ -177,8 +210,10 @@ Every Lua engine context in this fork is bounded (engine side:
     **This is a conservative worst-case estimate**: some legitimate calls
     whose actual match would be fast are rejected (e.g. an unanchored
     quantifier pattern over a long homogeneous run with a failing
-    suffix). Plain find, anchored patterns and short runs are the cheap
-    paths.
+    suffix; the per-instance factors keep repeated-segment patterns
+    cheap on short runs — the proof's v6 fixture family — but long-run
+    subjects still trip). Plain find, anchored patterns and short runs
+    are the cheap paths.
   - `string.format`: `(format + string arguments)/16 +` the widest parsed
     width/precision `/16` (a huge width like `'%100000000d'` is rejected
     up front; Lua itself caps real widths at two digits, so some specs the
@@ -230,7 +265,16 @@ Every Lua engine context in this fork is bounded (engine side:
   invocation always reads. Residual overshoot: at most 255 light wrapper
   calls or < 4096 charged units can pass an already-tripped deadline
   between two reads; the hook (10k instructions) and allocator (≥ 64 KiB)
-  checkpoints are unchanged. No budget number changes: frame 5M/50 ms,
+  checkpoints are unchanged. **Since FIX4 the pattern wrappers force the
+  post-delegation read** (`string.find`/`match`/`gmatch`/`gsub` and the
+  gmatch iterator): a single underestimated matcher call is exactly the
+  shape the throttle cannot see — few calls, few charged units, so
+  neither arm ever crosses — while the delegated call can burn hundreds
+  of milliseconds inside one C call that no other checkpoint reaches
+  mid-flight (the count hook only fires between VM instructions). Pattern
+  calls are rare and heavy enough that one real clock read each is noise;
+  the u5 byte-verify loop (131k calls/frame) never touches them. No budget
+  number changes: frame 5M/50 ms,
   load 50M/500 ms, batch aggregate and memory are all intact.
 - **CPU (load chunk-run budget)** — the chunk run of a load
   (`mScriptContextLoadVF`'s second half: the engine runs the just-compiled
@@ -328,7 +372,7 @@ adapter init (measured: the socket proof's ~71 ms / ~1.3M-instruction
 top-level) with ~7× time headroom while staying finite. Coverage
 qualification: every runaway *measured* (VM
 spins, allocation storms, heavy-C loops, and the pattern shapes the estimator
-recognizes — see the q–t gate rows) is cut at ≤ ~52–60 ms/frame, and an
+recognizes — see the q–v gate rows) is cut at ≤ ~52–60 ms/frame, and an
 abusive top-level load at ≤ ~500 ms once; a pathological
 shape the pre-charge estimator does not recognize remains bounded only by the
 deadline checkpoints (the residual above), not by a hard mid-call cut. The
@@ -395,7 +439,7 @@ After building, from the repository root:
 
 ```sh
 node mgba-splitscreen/web/proof/proof-node.mjs          # wave-2 regression
-node mgba-splitscreen/web/proof/quota-proof-node.mjs    # wave-3 quota proof (a-u)
+node mgba-splitscreen/web/proof/quota-proof-node.mjs    # wave-3 quota proof (a-v)
 ```
 
 Browser (Chromium headless via Playwright; reuse `proof-browser.mjs` with
@@ -551,6 +595,37 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
     fits the 50 ms deadline with margin (before FIX3b this exact
     shape died mid-verify on ~20 ms of clock-read platform cost —
     the E2E timeout).
+- **v. repeated sequential dangerous segments (FIX4)** — the re-review
+  probe family `^(a*a*c)^5a*a*d` over `(a^12c)^5a^12b`: the estimator
+  now registers one INSTANCE per closing (identical sequential
+  segments multiply: 546 × `binomial(14,2)`^5 = 3.4e12 attempts vs the
+  old deduplicated 546), and the pattern wrappers force a real clock
+  read after delegating. All at the DEFAULT quota, host frames
+  advancing:
+  - **v1** anchored, rotating `s:find`/`string.match`/`string.gsub`
+    per frame (the exact probe): one quota error per frame for 20
+    frames, contained ~instantly (one uncontained call was 544 ms);
+  - **v2** the same shape WITHOUT `^` (E=3, every start position):
+    `find` per frame, one quota error every frame (one uncontained
+    call was 4.1 s);
+  - **v3** the load-time R=14/k=6 variant built and called at top
+    level: the load fails contained (`-4`, quota-instructions, fast —
+    was rc 0 after 1443 ms), and a good load succeeds right after;
+  - **v4** a `gmatch` iterator over the unanchored shape: the first
+    iteration per frame carries the full term and is rejected every
+    frame;
+  - **v5** R/k variants rotating per frame — (R=8,k=5) 225×45⁴ = 9.2e8,
+    (R=6,k=6) 168×28⁵ = 2.9e9, (R=20,k=3) 693×231² = 3.7e7, all over
+    the 5M budget — plus a distinct-segments control
+    (`a*a*cb*b*de*e*g` over `a³⁰cb³⁰de³⁰f`, anchored, 496³ = 1.2e8)
+    that the old candidate product already contained and the instance
+    model must keep contained;
+  - **v6** legitimate fidelity: a fresh context runs repeated segments
+    that MATCH (`^(a*a*c)^3$` over `"aac"`×3, exact start/end), a
+    distinct-segment match, a small gmatch over a repeated-segment
+    pattern, and a date-pattern find/match/gsub over a 100-date text —
+    9 exact-result checks, zero errors, zero quota errors (scenario
+    s's 94/94 also re-passes on the same build).
 
 The wave-2 proof (`proof.mjs` family) continues to run unchanged as a
 regression gate.
@@ -826,6 +901,102 @@ already-tripped deadline before the next read trips — the hook and
 allocator checkpoints are unthrottled, so VM-executing or allocating loops
 keep meeting the clock at their original granularity.
 
+## FIX4 measured gate run (2026-12-29, same machine/toolchain: nobara-pc, emcc 7.0.5, node v25.4.0)
+
+This round covers the FIX4 re-review work (repeated sequential dangerous
+segments counted once): the pattern estimator now registers one
+dangerous-segment INSTANCE per closing — identical sequential segments
+multiply instead of deduplicating into one candidate — and the pattern
+wrappers force a real clock read after delegating (defense in depth: the
+throttle cannot see a single underestimated matcher call). Implemented by
+the opencode agent (glm-5.3); the table below is that agent's runs, and the
+coordinator audited the full diff (fixing two exponent slips in the
+arithmetic comments and the v6 check count), rebuilt, and re-ran every
+gate — coordinator numbers in the verification paragraph after the table.
+
+**Why (measured by the coordinator's re-review)**: `s:find(pat)` with
+`s = rep(rep("a",12).."c",5) .. rep("a",12).."b"` and
+`pat = "^"..rep("a*a*c",5).."a*a*d"` ran **544 ms per call** in a frame
+with `quotaErrors 0` (4.1 s unanchored; 1443 ms for the load-time R=14
+variant, rc 0). The estimator kept only a per-byte peak segment and
+deduplicated candidates by intersection bitmap, so the six sequential
+dangerous segments — all `{a}` with count 2 — collapsed into ONE
+~546-attempt term (6 runs × `binomial(14,2)`) while the partition bound
+is ~`binomial(14,2)`^6 = 91⁶ = 5.7×10¹¹ attempts; the FIX3b
+throttle also never re-read the clock after delegation (few calls, few
+charged units — neither arm crosses). The instance model prices the probe
+at 546 × 91⁵ ≈ 3.4×10¹² (early-exit once past the budget), rejected before
+the matcher runs.
+
+**Build**: `bash mgba-splitscreen/web/build.sh` exit 0. Artifact sizes vs
+the FIX3b gate: wasm **1,209,634 B** (+2,221 B, +0.18% over 1,206,413),
+js 73,316 B, `libmgba.a` 1,881,000 B, `liblua.a` 327,062 B. The +2.2 KB is
+the instance machinery (per-closing-event snapshot dedup, the shape cache,
+the instance list, the end-of-pattern flush with per-segment last-quant
+tracking) and the forced-checkpoint flag through the 37 wrapper
+checkpoint call sites.
+
+**Node quota proof** (`quota-proof-node.mjs`, scenarios a–v, 2 runs, both
+exit 0; run 1 / run 2, ~5.5 s per run):
+
+| Scenario | Measured |
+| --- | --- |
+| v1 | anchored probe rotating find/match/gsub @ default: **20 quota errors / 20 frames**, host **20/20**, **0.404 / 0.407 ms per frame** — every call rejected before the matcher runs (one uncontained call was **544 ms**) |
+| v2 | the same shape WITHOUT `^` (E=3): 20 quota errors / 20 frames, host 20/20, **0.398 / 0.401 ms/frame** (one uncontained call was **4.1 s**) |
+| v3 | top-level R=14/k=6 load: **`-4` in 0.383 / 0.529 ms**, quota-instructions, MGS_QUOTA marker, a good load right after (`v3_ok = 5`) — was **rc 0 after 1443 ms** |
+| v4 | first `gmatch` iteration of the unanchored shape per frame: 20 quota errors / 20 frames, host 20/20, **0.396 / 0.405 ms/frame** |
+| v5 | (R=8,k=5) 225×45⁴ = 9.2e8, (R=6,k=6) 168×28⁵ = 2.9e9, (R=20,k=3) 693×231² = 3.7e7, rotating per frame + the distinct-segments control (`a*a*cb*b*de*e*g` over `a³⁰cb³⁰de³⁰f`, anchored, 496³ = 1.2e8): **20 quota errors / 20 frames** (every variant call rejected), host 20/20, **0.396 / 0.413 ms/frame** |
+| v6 | legitimate fidelity, fresh context: **9/9 exact-result checks** (repeated segments matching `^(a*a*c)^3$` over `"aac"`×3 at exact start/end, a distinct-segment match, a gmatch over a repeated-segment pattern, a date find/match/gsub over a 100-date text), **0 errors, 0 quota errors** |
+| q | 12-star probe + variants: 20 quota errors / 20 frames, host 20/20, **0.421 / 0.41 ms/frame** — unchanged shape (single-instance patterns keep exactly the old term) |
+| s | **94/94** fidelity checks, 0 errors, 0 quota errors — unchanged |
+| u5 | 64 KiB byte-wise verify (the FIX3b target shape): 5/5 frames complete, 0 quota errors, **31.69 / 31.72 ms/frame** — unchanged within noise of the FIX3b gate (33.25/32.10): the forced reads live only in the pattern wrappers, which this loop never calls |
+| u1–u4 | unchanged within noise: u1 `instr_last` **18,862,146** (identical both runs and to the FIX3/FIX3b gates), load 134.0 / 128.1 ms; u2 contained spin `-4` in 252.9 / 253.9 ms; u3 `-4` in 0.095 / 0.094 ms; u4 28.78 ms per contained spin frame |
+| j, r, t | unchanged within recorded gate ranges: j 54.1 ms/frame `instr_last` 1,836,540 (deadline-clamped family); r 14.5 / 1.59 ms/frame; t 0.40 / 52.4 / 0.41 / 51.6 ms/frame |
+| a | counter 0→**601** / 600 frames, 0 errors, 250.1 ms |
+
+**Socket proof** (`socket-node.mjs`, NOT modified): PASS, exit 0 —
+`{"sandbox_ok":1,"surface_ok":1,"gc_skipped":0,"host_live":0}`.
+
+**Wave-2 regression** (`proof-node.mjs`): counter 0→**601** / 600 frames,
+`sandbox_ok=1`, `libs_ok=1`, baseline 235.2 ms / callback 0.383 ms per
+frame (overhead −0.007 ms/frame) — the instance machinery adds nothing
+measurable to the per-frame path.
+
+**Coordinator verification** (same build, wasm 1,209,634 B): quota proof
+a–v **2 runs, both exit 0** — v1 20/20 quota errors, host 20/20,
+0.465/0.416 ms/frame; v2 20/20, 0.550/0.388; v3 load `-4` in
+0.742/0.388 ms; v4 20/20, 0.399/0.389; v5 20/20, 0.432/0.383; v6 9/9,
+0 errors; s 94/94; q 0.456/0.516; u1 `instr_last` 18,862,146; u5 5/5
+frames, 0 quota errors, 34.62/33.52 ms/frame. Socket proof PASS
+`{"sandbox_ok":1,"surface_ok":1,"gc_skipped":0,"host_live":0}`; wave-2
+counter 0→601. **Socket E2E** (`~/Projects/wave3-e2e`,
+`FORK_WEB_DIR` → this worktree, `scripts/run-socket-e2e.sh`): **PASS,
+exit 0, 2 internal runs** — pingMs 797.6/795.7, bwMs 143.9/144.2,
+counters hostSent 478, hostRecv 275,912, guestSent 275,912,
+guestRecv 478, hostEof 2, errors 0, reconnect 16/15/15/16, exact in
+both runs.
+
+Edge probes beyond the proof (a standalone C harness driving the exact
+estimator section): the exact probe's term returns **411,449,766** against
+a 5M remaining (the early-exit value of 546×91⁵; the precharge trips
+regardless), the v6 repeated-match shape **648**, the distinct-match shape
+**3375**, the 100-date text **13,500**, the FIX2 calibration
+`a*a*c` over `'a'`×4000 **8,006,001** = `binomial(4002,2)` exactly
+(single-instance patterns unchanged), `[ab]*[ab]*c` over a 12-run **455**
+(one instance — the event-local dedup), `(a*)(b*)a` over `'a'`×10 **11**
+(the end-of-pattern flush), 12 distinct dangerous shapes and 2001
+repetitions of `(a*a*c)` both **saturate** (the shape and instance caps).
+Estimator cost on the probe family is one 89-byte subject scan per
+distinct shape — microseconds.
+
+**Honest scope note**: the forced post-delegation clock read bounds an
+*underestimated* delegated matcher at its own exit (one call's runtime
+past the deadline, then the error), not mid-call — a shape that both
+escapes the estimator AND burns hundreds of milliseconds still overshoots
+one deadline window before tripping. The estimator's instance model now
+covers the known repeated-segment family; the residual is shapes it still
+underestimates (see the residual list).
+
 ## Third-party attribution (MIT)
 
 
@@ -866,7 +1037,10 @@ source comment at the adapted functions.
   single C call that neither allocates nor hits a checkpoint — a
   long-string `==` comparison in the VM, `emu` C methods, C metamethods, or
   a pattern shape the estimator underestimates — is not cut mid-call and
-  can overshoot the deadline and the frame. After it returns, the sticky
+  can overshoot the deadline and the frame (for the pattern wrappers the
+  overshoot ends at the delegated call's own exit: FIX4 forces the
+  post-delegation clock read, so the trip and error surface there). After
+  it returns, the sticky
   trip plus the batch aggregate fail-fast every subsequent callback of that
   frame. The batch deadline therefore does **not** bound a whole frame
   hard; it bounds the *sequence* of checkpointed operations.
@@ -878,8 +1052,13 @@ source comment at the adapted functions.
   ubiquitous). Plain find, anchored patterns and short runs are the cheap
   paths; scripts hitting a false rejection should restructure the pattern
   (anchor it, narrow the first item's class) or raise the quota. The
-  estimator also analyzes at most 8 distinct segment-intersection shapes
-  per pattern and saturates beyond that (contrived patterns are rejected).
+  estimator also analyzes at most 8 distinct dangerous-segment
+  `(bitmap, count)` shapes per pattern (the shape cache; the 9th
+  saturates — contrived patterns are rejected), caps the instance list
+  at 1024 closings (beyond saturates), and prices sequential segments
+  by the base-run-sum × per-instance partition-factor formula — a
+  deliberate middle ground that keeps repeated-segment patterns cheap
+  on short runs while multiplying genuinely dangerous ones.
 - **The deadline is wall-clock approximate and device-dependent** (Emscripten
   `clock_gettime` over `performance.now`), and one C unit of work can
   overshoot it before the next checkpoint: the default-quota heavy-C probe
@@ -893,7 +1072,12 @@ source comment at the adapted functions.
   before the next read trips) — the count hook (10k instructions) and
   allocator (≥ 64 KiB) checkpoints are unchanged, so a loop that also
   executes VM work or allocates meets an unthrottled checkpoint as
-  before.
+  before. Since FIX4 this residual does NOT apply to the pattern
+  wrappers' post-delegation checkpoint (find/match/gmatch/gsub and the
+  gmatch iterator always read the clock there): an underestimated
+  pattern call is caught at its own exit, so the worst residual for a
+  delegated matcher is the call's own runtime past the deadline, not
+  the throttle window.
 - **Heavy one-shot init in a `"start"` handler is bounded like a frame
   callback** (the 5–50 ms deadline and the callback-batch aggregate): the
   load budget covers only the load's own chunk run, by design — `start`

@@ -801,27 +801,60 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * find/match, mirroring lstrlib's posrelatI; the whole subject for
  * gsub/gmatch). The term comes from a segment analysis of the parsed
  * items: for every byte c the run of consecutive quantified items that
- * can all consume c is tracked; when such a run's last quantified item
- * is followed by a mandatory item (the "failing suffix"), the worst
- * case is the number of ways to partition the longest subject run of
- * the run's common bytes among its E backtracking choices —
- * binomial(R+E, E) summed over every subject run R of the segment's
- * common bytes (many medium runs backtrack as surely as one long run),
- * with sequential dangerous segments multiplying each other's terms
- * (E = the quantified-item count, +1 when every start position is
- * tried — unanchored find/match/gsub, and always for gmatch — and +1
- * again when a backreference multiplies the attempts).
- * Calibrated against native Lua: anchored a*a*c over an 'a' run of 4000
- * makes ~binomial(4002,2) = 8M attempts (~45 ms native), so the default
- * 5M budget rejects R > ~3162 before delegating; the reviewer's
- * 12-star probe (R=48) is astronomically over. Runs without a failing
- * suffix are linear (R/16); patterns without quantified items are
- * charged the literal-scan shape instead (F * min(plen,64)/16, F =
- * subject bytes matching the first item — the same shape as plain
- * find); %b items get their own term because an unanchored %b() over
- * '((((…' is O(n^2). Segment runs are tracked per byte (not just the
- * single best) so a dangerous run on ANY byte is caught, and candidates
- * with identical charset intersections share one subject scan.
+ * can all consume c is tracked, and every time such a run is CLOSED by
+ * a failing suffix — a mandatory item or a '+' that cannot consume c
+ * ('+' must consume one byte of its own class), a %b, a backreference,
+ * the '$' anchor, or the end-of-pattern flush when a mandatory item
+ * still follows the run's last quantified item — the closing registers
+ * one dangerous-segment INSTANCE: a snapshot of the run's intersection
+ * bitmap and quantified-item count (the strongest count kept when
+ * several bytes of the SAME segment close together — [ab]*[ab]*c is
+ * one instance, not two). Closings do NOT deduplicate across events:
+ * a repeated (a*a*c) registers one instance per repetition, because
+ * each repetition's failing suffix enumerates its own partition tree —
+ * k sequential segments with count E over runs of R attempt up to
+ * ~binomial(R+E,E)^k splits (the FIX4 re-review probe:
+ * ^(a*a*c)^5a*a*d over (a^12c)^5a^12b ran 544 ms per call at zero
+ * charge because the old per-byte peak/dedup collapsed the six
+ * identical sequential segments into one ~546-attempt term).
+ *
+ * The term from instances: one cached subject scan per DISTINCT
+ * (bitmap, count) shape computes runSum — the sum over every subject
+ * run R of binomial(R+E, E), E = the count + 1 when every start
+ * position is tried (unanchored find/match/gsub, and always for
+ * gmatch) and +1 again when a backreference multiplies the attempts —
+ * and maxRun, the longest run of the bitmap. firstTerm = the largest
+ * instance's runSum multiplied by binomial(maxRun+count, count) for
+ * every OTHER instance (the gmatch per-iteration term multiplies that
+ * factor over ALL instances — one start's backtracking). Why the
+ * run-sum carries the starts/backref factors once and every further
+ * sequential segment only its per-run partition count: summing
+ * binomial(runRest+E, E) over the starts inside one run is exactly
+ * that run's binomial(run+E+1, E+1) term of the run-sum (hockey
+ * stick), so the starts/backref dimension is fully accounted in ONE
+ * segment's run-sum, while each additional sequential segment
+ * contributes its own per-run partition count — multiplying full
+ * run-sums per instance would cube legitimate repeated-segment
+ * patterns over many-run subjects (a date pattern over a large text).
+ * A single-instance pattern keeps exactly the previous model's term.
+ * Calibrated against native Lua: anchored a*a*c over an 'a' run of
+ * 4000 makes ~binomial(4002,2) = 8M attempts (~45 ms native), so the
+ * default 5M budget rejects R > ~3162 before delegating; the
+ * reviewer's 12-star probe (R=48) is astronomically over. Runs without
+ * a failing suffix are linear (R/16, tracked as per-byte peaks — also
+ * the whole model when a pattern closes no dangerous segment);
+ * patterns with no quantified items are charged the literal-scan shape
+ * instead (F * min(plen,64)/16, F = subject bytes matching the first
+ * item — the same shape as plain find); %b items get their own term
+ * because an unanchored %b() over '((((…' is O(n^2), multiplying into
+ * firstTerm like another segment. Estimator cost stays bounded: at
+ * most _LUAQ_CAND_MAX distinct dangerous shapes are ever scanned (a
+ * 9th distinct shape saturates — conservative, like the candidate
+ * overflow) and repeated identical instances hit the shape cache, so
+ * no per-instance rescans; the instance list itself is capped at
+ * _LUAQ_INST_MAX and saturates beyond. Segment runs are tracked per
+ * byte (not just the single best) so a dangerous run on ANY byte is
+ * caught.
  *
  * The estimate is a conservative upper bound: some legitimate calls
  * whose actual match would be fast are rejected (an unanchored
@@ -843,10 +876,19 @@ static void _luaQuotaHookThread(struct mScriptEngineContextLua* luaContext, lua_
  * are additionally capped at ~2x the limit in _luaQuotaPrecharge. */
 #define _LUAQ_TERM_SAT (UINT64_MAX / 4)
 
-/* Distinct segment-intersection candidates evaluated (more distinct
- * shapes than this means a contrived pattern: the saturated term —
- * conservative, and it bounds the estimator's subject scans). */
+/* Distinct segment-intersection candidates evaluated — also the cap of
+ * the dangerous-shape cache and of one closing event's snapshot list
+ * (more distinct shapes than this means a contrived pattern: the
+ * saturated term — conservative, and it bounds the estimator's subject
+ * scans). */
 #define _LUAQ_CAND_MAX 8
+
+/* Dangerous-segment instances registered by one analysis (see the
+ * block comment). A pattern longer than _LUAQ_PATTERN_MAX bytes has at
+ * most _LUAQ_PATTERN_MAX items, so a genuine pattern cannot approach
+ * this; beyond the cap the term saturates (conservative, like the
+ * candidate overflow). */
+#define _LUAQ_INST_MAX 1024
 
 /* Conversion specifiers of Lua's string.format (lstrlib's switch); a
  * parsed width/precision only counts toward the charge when the spec
@@ -1192,6 +1234,89 @@ static uint64_t _luaQCountInSet(const uint8_t* bits, const char* subject, size_t
 	return count;
 }
 
+/* One distinct dangerous-segment SHAPE (FIX4): a closing snapshot
+ * (intersection bitmap, quantified-item count) plus the cached subject
+ * scan results filled in after the segment scan — runSum (sum over
+ * subject runs of binomial(run+E, E)) and maxRun. At most
+ * _LUAQ_CAND_MAX distinct shapes are ever scanned, which bounds the
+ * estimator's subject work; repeated identical instances reuse the
+ * cached entry instead of rescanning. */
+struct _luaQInstShape {
+	uint8_t bits[32];
+	uint16_t count;
+	uint64_t runSum;
+	size_t maxRun;
+	bool over;
+};
+
+/* Per-closing-event snapshot list, deduplicated by bitmap (see
+ * _luaQEventSnapAdd). */
+struct _luaQEventSnap {
+	uint8_t bits[32];
+	uint16_t cnt;
+};
+
+/* Merge one closing snapshot (bits, cnt) into the current closing
+ * event's list: a bitmap already present keeps only the strongest
+ * count — one segment seen from several of its bytes is ONE instance
+ * ([ab]*[ab]*c closes 'a' and 'b' with the same intersection; a
+ * stronger count for the same bitmap dominates the weaker shape's
+ * partitions, so dropping it stays conservative). More than
+ * _LUAQ_CAND_MAX distinct bitmaps within ONE event necessarily means
+ * more than _LUAQ_CAND_MAX distinct (bitmap, count) shapes — the same
+ * contrived-pattern saturation — and returns false. */
+static bool _luaQEventSnapAdd(struct _luaQEventSnap* snaps, size_t* nsp, const uint8_t* bits, uint16_t cnt) {
+	size_t k;
+	for (k = 0; k < *nsp; ++k) {
+		if (memcmp(snaps[k].bits, bits, 32) == 0) {
+			if (cnt > snaps[k].cnt) {
+				snaps[k].cnt = cnt;
+			}
+			return true;
+		}
+	}
+	if (*nsp >= _LUAQ_CAND_MAX) {
+		return false;
+	}
+	memcpy(snaps[*nsp].bits, bits, 32);
+	snaps[*nsp].cnt = cnt;
+	++*nsp;
+	return true;
+}
+
+/* Register one closing event's deduplicated snapshots as instances:
+ * each (bitmap, count) is looked up in / added to the shape cache
+ * (bounded by _LUAQ_CAND_MAX — the 9th distinct dangerous shape
+ * saturates), and one instance (a shape index) is appended per
+ * snapshot, with NO deduplication across closing events: a repeated
+ * (a*a*c) registers one instance per repetition. Returns false when
+ * the shape or instance cap is hit (the term saturates, conservative,
+ * like the candidate overflow). */
+static bool _luaQInstRegister(struct _luaQInstShape* shapes, size_t* nshapes, uint8_t* insts, size_t* ninst, const struct _luaQEventSnap* snaps, size_t nsp) {
+	size_t k;
+	size_t s;
+	for (k = 0; k < nsp; ++k) {
+		for (s = 0; s < *nshapes; ++s) {
+			if (shapes[s].count == snaps[k].cnt && memcmp(shapes[s].bits, snaps[k].bits, 32) == 0) {
+				break;
+			}
+		}
+		if (s == *nshapes) {
+			if (*nshapes >= _LUAQ_CAND_MAX) {
+				return false;
+			}
+			shapes[*nshapes].count = snaps[k].cnt;
+			memcpy(shapes[*nshapes].bits, snaps[k].bits, 32);
+			++*nshapes;
+		}
+		if (*ninst >= _LUAQ_INST_MAX) {
+			return false;
+		}
+		insts[(*ninst)++] = (uint8_t) s;
+	}
+	return true;
+}
+
 /* Full estimate for one pattern call: parse, segment analysis, subject
  * scans. `nEff` is the effective subject length; `startsFactor` is
  * true when every start position can be tried (unanchored
@@ -1218,14 +1343,29 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 	uint64_t itTerm = 0;
 	uint16_t qmax = 0;
 	/* Per-byte segment state: the current run (count), its intersection
-	 * (inter) and the run's best snapshot (peak/peakInter/peakLastQuant).
-	 * ~32 KiB on the C stack; the wasm stack is 1 MiB. */
+	 * (inter), the run's best snapshot (peak/peakInter/peakLastQuant)
+	 * and the current segment's last quantified item (segLastQuant —
+	 * reset at every close, used by the end-of-pattern flush). FIX4
+	 * instance state: the shape cache, the instance list (shape
+	 * indices) and the per-closing-event snapshot list are bounded
+	 * stack arrays (~1.7 KiB together), so the only heap allocation
+	 * remains `items`, freed at the single exit — nothing else needs
+	 * freeing on any path. Per-byte state is ~32 KiB on the C stack;
+	 * the wasm stack is 1 MiB. */
 	uint16_t count[256];
 	uint16_t peak[256];
 	int peakLastQuant[256];
+	int segLastQuant[256];
 	uint8_t inter[256][32];
 	uint8_t peakInter[256][32];
 	bool hasMandAfter[_LUAQ_PATTERN_MAX + 1];
+	struct _luaQInstShape shapes[_LUAQ_CAND_MAX];
+	uint8_t insts[_LUAQ_INST_MAX];
+	struct _luaQEventSnap evSnaps[_LUAQ_CAND_MAX];
+	size_t nshapes = 0;
+	size_t ninst = 0;
+	size_t nevSnap = 0;
+	bool saturated = false;
 	int c;
 	int i;
 
@@ -1255,6 +1395,23 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 		count[c] = 0;
 		peak[c] = 0;
 		peakLastQuant[c] = -1;
+		segLastQuant[c] = -1;
+	}
+	/* hasMandAfter[j]: a mandatory item exists at an index > j (the
+	 * failing-suffix test — computed before the segment scan because
+	 * the end-of-pattern flush needs it while closing the surviving
+	 * segments). */
+	{
+		bool acc = false;
+		for (i = (int) n - 1; i >= 0; --i) {
+			const struct _luaQItem* it = &items[i];
+			hasMandAfter[i] = acc;
+			acc = acc
+				|| (it->kind == _LUAQ_IT_CHAR && (it->quant == 0 || it->quant == '+'))
+				|| it->kind == _LUAQ_IT_BALANCED
+				|| it->kind == _LUAQ_IT_BACKREF
+				|| it->kind == _LUAQ_IT_ANCHOR_END;
+		}
 	}
 	/* Segment scan. For each byte c, count[c] tracks the quantified
 	 * items since the last reset that can all consume c; inter[c] is
@@ -1263,7 +1420,18 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 	 * a mandatory item (or '+', which must consume a non-c byte)
 	 * splits the runs of every byte it cannot consume; %b, backrefs
 	 * and the '$' anchor block everything; captures and %f are
-	 * transparent. */
+	 * transparent.
+	 *
+	 * FIX4: every reset of a byte with count[c] > 0 is a CLOSING EVENT
+	 * — the segment was closed by a failing suffix — and contributes a
+	 * snapshot to the event list (deduplicated by bitmap within the
+	 * event, the strongest count kept). The event is registered as
+	 * instances right after the closing item: one instance per
+	 * snapshot, with NO dedup across events, so (a*a*c) repeated
+	 * registers one instance per repetition. Once a cap saturates the
+	 * term, registration stops (the resets keep the scan state
+	 * consistent); the saturated term below dominates everything the
+	 * scan could still add. */
 	for (i = 0; i < (int) n; ++i) {
 		const struct _luaQItem* it = &items[i];
 		switch (it->kind) {
@@ -1281,24 +1449,38 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 								inter[c][w] &= it->bits[w];
 							}
 						}
+						segLastQuant[c] = i;
 						if (count[c] > peak[c]) {
 							peak[c] = count[c];
 							peakLastQuant[c] = i;
 							memcpy(peakInter[c], inter[c], 32);
 						}
 					} else if (it->quant == '+') {
-						/* '+' must consume a non-c byte: splits c-runs */
+						/* '+' must consume a non-c byte: closes c's
+						 * segment (before joining the segment of the
+						 * bytes it can consume) */
+						if (!saturated && count[c] > 0
+						    && !_luaQEventSnapAdd(evSnaps, &nevSnap, inter[c], count[c])) {
+							saturated = true;
+						}
 						count[c] = 0;
+						segLastQuant[c] = -1;
 					}
 					/* canEmpty items leave non-member runs intact
 					 * (they can match empty) */
 				}
 			} else {
-				/* mandatory single-char: leaves its bytes' runs, splits
-				 * the others */
+				/* mandatory single-char: closes every byte it cannot
+				 * consume (the counts of its own bytes stay — the
+				 * segment continues through it) */
 				for (c = 0; c < 256; ++c) {
 					if (!(it->bits[c >> 3] & (1u << (c & 7)))) {
+						if (!saturated && count[c] > 0
+						    && !_luaQEventSnapAdd(evSnaps, &nevSnap, inter[c], count[c])) {
+							saturated = true;
+						}
 						count[c] = 0;
+						segLastQuant[c] = -1;
 					}
 				}
 			}
@@ -1307,12 +1489,46 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 		case _LUAQ_IT_BALANCED:
 		case _LUAQ_IT_BACKREF:
 		case _LUAQ_IT_ANCHOR_END:
-			/* mandatory blockers: split every run */
-			memset(count, 0, sizeof(count));
+			/* mandatory blockers: close every open segment */
+			for (c = 0; c < 256; ++c) {
+				if (!saturated && count[c] > 0
+				    && !_luaQEventSnapAdd(evSnaps, &nevSnap, inter[c], count[c])) {
+					saturated = true;
+				}
+				count[c] = 0;
+				segLastQuant[c] = -1;
+			}
 			break;
 		default:
 			/* captures and %f are transparent */
 			break;
+		}
+		if (!saturated && nevSnap) {
+			if (!_luaQInstRegister(shapes, &nshapes, insts, &ninst, evSnaps, nevSnap)) {
+				saturated = true;
+			}
+		}
+		nevSnap = 0;
+	}
+	/* End-of-pattern flush: segments still open whose last quantified
+	 * item has a mandatory item after it have the same failing-suffix
+	 * shape — their closer can consume their bytes, so no mid-pattern
+	 * reset ever closed them (e.g. '(a*)(b*)a': the final 'a' consumes
+	 * 'a', yet the a* segment's partitions all end at it). Trailing
+	 * segments with nothing mandatory after them stay linear. */
+	for (c = 0; c < 256; ++c) {
+		if (count[c] > 0 && segLastQuant[c] >= 0 && segLastQuant[c] < (int) n
+		    && hasMandAfter[segLastQuant[c]]) {
+			if (!saturated
+			    && !_luaQEventSnapAdd(evSnaps, &nevSnap, inter[c], count[c])) {
+				saturated = true;
+			}
+			count[c] = 0;
+		}
+	}
+	if (!saturated && nevSnap) {
+		if (!_luaQInstRegister(shapes, &nshapes, insts, &ninst, evSnaps, nevSnap)) {
+			saturated = true;
 		}
 	}
 	for (c = 0; c < 256; ++c) {
@@ -1320,25 +1536,67 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 			qmax = peak[c];
 		}
 	}
-	/* hasMandAfter[j]: a mandatory item exists at an index > j (the
-	 * failing-suffix test for the candidate ending at j). */
-	{
-		bool acc = false;
-		for (i = (int) n - 1; i >= 0; --i) {
-			const struct _luaQItem* it = &items[i];
-			hasMandAfter[i] = acc;
-			acc = acc
-				|| (it->kind == _LUAQ_IT_CHAR && (it->quant == 0 || it->quant == '+'))
-				|| it->kind == _LUAQ_IT_BALANCED
-				|| it->kind == _LUAQ_IT_BACKREF
-				|| it->kind == _LUAQ_IT_ANCHOR_END;
-		}
-	}
 
-	/* Candidates: bytes with a nonzero peak, deduplicated by their
-	 * segment intersection (identical bitmaps share one subject scan),
-	 * at most _LUAQ_CAND_MAX distinct shapes (a contrived pattern with
-	 * more gets the saturated term — conservative). */
+	/* Term computation (FIX4). With dangerous-segment instances
+	 * registered, sequential dangerous segments multiply per INSTANCE:
+	 * the largest instance's run-sum — which alone carries the starts/
+	 * backreference factors and the sum over every subject run (see
+	 * the block comment for why the factors apply once) — times
+	 * binomial(maxRun+count, count) for every other instance; the
+	 * gmatch per-iteration term applies the partition factor to every
+	 * instance. Products saturate and stop early once past `remaining`
+	 * (the precharge trips regardless of the exact value); a cap hit
+	 * during registration (event, shape or instance) saturates. */
+	if (saturated) {
+		firstTerm = _LUAQ_TERM_SAT;
+		itTerm = _LUAQ_TERM_SAT;
+	} else if (ninst > 0) {
+		size_t s;
+		size_t maxi = 0;
+		size_t t;
+		for (s = 0; s < nshapes; ++s) {
+			/* one cached scan per distinct shape: E = the count plus
+			 * this call shape's starts/backref factors */
+			uint64_t e = shapes[s].count + (startsFactor ? 1 : 0) + (hasBackref ? 1 : 0);
+			shapes[s].runSum = _luaQRunTermSum(shapes[s].bits, subject, nEff, e, remaining, &shapes[s].maxRun, &shapes[s].over);
+		}
+		for (t = 1; t < ninst; ++t) {
+			if (shapes[insts[t]].runSum > shapes[insts[maxi]].runSum) {
+				maxi = t;
+			}
+		}
+		firstTerm = shapes[insts[maxi]].runSum;
+		if (!firstTerm) {
+			firstTerm = 1; /* zero run-sums floor at 1, like the old product's t?1:1 */
+		}
+		for (t = 0; t < ninst && firstTerm <= remaining; ++t) {
+			uint64_t f;
+			if (t == maxi) {
+				continue;
+			}
+			f = _luaQBinomial((uint64_t) shapes[insts[t]].maxRun + shapes[insts[t]].count, shapes[insts[t]].count);
+			firstTerm = _luaQMulSat(firstTerm, f ? f : 1);
+		}
+		/* gmatch per-iteration: one start's backtracking — the
+		 * partition factor of EVERY instance, no starts/backref
+		 * factor */
+		itTerm = 1;
+		for (t = 0; t < ninst && itTerm <= remaining; ++t) {
+			uint64_t f = _luaQBinomial((uint64_t) shapes[insts[t]].maxRun + shapes[insts[t]].count, shapes[insts[t]].count);
+			itTerm = _luaQMulSat(itTerm, f ? f : 1);
+		}
+	} else {
+	/* Candidates (the no-instance path): bytes with a nonzero peak,
+	 * deduplicated by their segment intersection (identical bitmaps
+	 * share one subject scan), at most _LUAQ_CAND_MAX distinct shapes
+	 * (a contrived pattern with more gets the saturated term —
+	 * conservative). Reaching here means no dangerous segment was ever
+	 * closed: every "suffix candidate" of the previous model would
+	 * have registered an instance (a mid-pattern closing or the
+	 * end-of-pattern flush is exactly that condition), so this block
+	 * degenerates to the linear R/16 charges — the suffix/product
+	 * branch is kept as the belt-and-braces mirror of the old
+	 * semantics. */
 	{
 		struct {
 			uint16_t cnt;
@@ -1441,6 +1699,7 @@ static bool _luaQuotaAnalyzePattern(const char* subject, size_t nEff, const char
 			firstTerm = hasSuffix ? prodTerm : linTerm;
 			itTerm = hasSuffix ? prodIter : linIter;
 		}
+	}
 	}
 
 	/* %b balanced items: an unanchored %b() over '((((…' is O(n^2) —
@@ -1776,13 +2035,25 @@ static int _luaQuotaCallOrig(lua_State* lua, const char* origKey) {
  * window. This changes only the frequency of this checkpoint's clock
  * read — the count hook, allocator, precharge and the direct deadline
  * checks in collectgarbage/string.rep are NOT throttled, and a trip
- * still sets the same sticky quotaExceeded flag. */
-static int _luaQuotaTimeTrip(lua_State* lua, struct mScriptEngineContextLua* luaContext) {
+ * still sets the same sticky quotaExceeded flag.
+ *
+ * FIX4: `force` bypasses both throttle arms (and still restarts the
+ * window). The pattern wrappers use it for their POST-delegation
+ * checkpoint: a single underestimated matcher call is exactly the
+ * shape the throttle cannot see — few calls, few charged units, so
+ * neither arm ever crosses — while the delegated call can burn
+ * hundreds of milliseconds inside one C call that no other checkpoint
+ * reaches (the count hook only fires between VM instructions). Pattern
+ * calls are rare and heavy enough that one real clock read each is
+ * noise; the u5 byte-verify loop (131k calls/frame) never touches
+ * them, so its fast path is unaffected. Pre-delegation checks and
+ * every other wrapper keep the throttled checkpoint. */
+static int _luaQuotaTimeTrip(lua_State* lua, struct mScriptEngineContextLua* luaContext, bool force) {
 	if (!luaContext->instructionLimit) {
 		return 0;
 	}
-	++luaContext->timeTripCalls;
-	if (luaContext->timeTripCalls >= _LUAQ_TIME_TRIP_CALLS
+	if (force
+	    || ++luaContext->timeTripCalls >= _LUAQ_TIME_TRIP_CALLS
 	    || luaContext->instructionCount - luaContext->timeTripInstrMark >= _LUAQ_TIME_TRIP_INSTR) {
 		/* Real checkpoint: read the clock, restart the throttle window. */
 		luaContext->timeTripCalls = 0;
@@ -2050,7 +2321,7 @@ static int _luaQuotaStringRep(lua_State* lua) {
  * (potentially long) walk. */
 static int _luaQuotaTableConcat(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2087,7 +2358,7 @@ static int _luaQuotaTableConcat(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_TABLE_CONCAT);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2104,7 +2375,7 @@ static int _luaQuotaTableConcat(lua_State* lua) {
 static int _luaQuotaFindMatchAux(lua_State* lua, bool find) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
 	const char* origKey = find ? _LUAQ_ORIG_STRING_FIND : _LUAQ_ORIG_STRING_MATCH;
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2135,7 +2406,9 @@ static int _luaQuotaFindMatchAux(lua_State* lua, bool find) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, origKey);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	/* post-delegation: FORCED read (FIX4) — the delegated matcher is
+	 * one C call the throttle arms cannot see */
+	trip = _luaQuotaTimeTrip(lua, luaContext, true);
 	if (trip) {
 		return trip;
 	}
@@ -2160,7 +2433,7 @@ static int _luaQuotaStringMatch(lua_State* lua) {
  * finds the same lastmatch, i.e. also nothing). */
 static int _luaQuotaGmatchIter(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2248,7 +2521,9 @@ static int _luaQuotaGmatchIter(lua_State* lua) {
 		lua_pushboolean(lua, true);
 		lua_setfield(lua, lua_upvalueindex(3), "d");
 	}
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	/* post-delegation: FORCED read (FIX4) — a delegated matcher call is
+	 * one C call the throttle arms cannot see */
+	trip = _luaQuotaTimeTrip(lua, luaContext, true);
 	if (trip) {
 		return trip;
 	}
@@ -2264,7 +2539,7 @@ static int _luaQuotaGmatchIter(lua_State* lua) {
  * catastrophic pattern unestimated. */
 static int _luaQuotaStringGmatch(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2294,7 +2569,8 @@ static int _luaQuotaStringGmatch(lua_State* lua) {
 				return trip;
 			}
 			int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_GMATCH);
-			trip = _luaQuotaTimeTrip(lua, luaContext);
+			/* post-delegation: FORCED read (FIX4) */
+			trip = _luaQuotaTimeTrip(lua, luaContext, true);
 			if (trip) {
 				return trip;
 			}
@@ -2326,7 +2602,8 @@ static int _luaQuotaStringGmatch(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_GMATCH);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	/* post-delegation: FORCED read (FIX4) */
+	trip = _luaQuotaTimeTrip(lua, luaContext, true);
 	if (trip) {
 		return trip;
 	}
@@ -2338,7 +2615,7 @@ static int _luaQuotaStringGmatch(lua_State* lua) {
  * function/table replacements run as VM work (hook-counted). */
 static int _luaQuotaStringGsub(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2357,7 +2634,9 @@ static int _luaQuotaStringGsub(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_GSUB);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	/* post-delegation: FORCED read (FIX4) — the delegated matcher is
+	 * one C call the throttle arms cannot see */
+	trip = _luaQuotaTimeTrip(lua, luaContext, true);
 	if (trip) {
 		return trip;
 	}
@@ -2371,7 +2650,7 @@ static int _luaQuotaStringGsub(lua_State* lua) {
  * are rejected before the original can raise its own error). */
 static int _luaQuotaStringFormat(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2445,7 +2724,7 @@ static int _luaQuotaStringFormat(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_FORMAT);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2456,7 +2735,7 @@ static int _luaQuotaStringFormat(lua_State* lua) {
  * stock: j defaults to i; positions posrelatI/getendpos semantics). */
 static int _luaQuotaStringByte(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2481,7 +2760,7 @@ static int _luaQuotaStringByte(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_BYTE);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2493,7 +2772,7 @@ static int _luaQuotaStringByte(lua_State* lua) {
  * accounting, like string.rep). */
 static int _luaQuotaStringPack(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2517,7 +2796,7 @@ static int _luaQuotaStringPack(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_PACK);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2527,7 +2806,7 @@ static int _luaQuotaStringPack(lua_State* lua) {
 /* string.unpack: the format walk plus the subject scan. */
 static int _luaQuotaStringUnpack(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2542,7 +2821,7 @@ static int _luaQuotaStringUnpack(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_UNPACK);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2553,7 +2832,7 @@ static int _luaQuotaStringUnpack(lua_State* lua) {
  * single item; the size computation itself is O(format)). */
 static int _luaQuotaStringPacksize(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2566,7 +2845,7 @@ static int _luaQuotaStringPacksize(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_STRING_PACKSIZE);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2580,7 +2859,7 @@ static int _luaQuotaStringPacksize(lua_State* lua) {
  * as VM work on top (hook-counted), so it gets the same charge. */
 static int _luaQuotaTableSort(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2627,7 +2906,7 @@ static int _luaQuotaTableSort(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_TABLE_SORT);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2638,7 +2917,7 @@ static int _luaQuotaTableSort(lua_State* lua) {
  * lstrlib's overflow guard). */
 static int _luaQuotaTableMove(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2665,7 +2944,7 @@ static int _luaQuotaTableMove(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_TABLE_MOVE);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2677,7 +2956,7 @@ static int _luaQuotaTableMove(lua_State* lua) {
  * delegate to the original's own error). */
 static int _luaQuotaTableInsert(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2701,7 +2980,7 @@ static int _luaQuotaTableInsert(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_TABLE_INSERT);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2712,7 +2991,7 @@ static int _luaQuotaTableInsert(lua_State* lua) {
  * the shift moves rawlen-pos elements down. */
 static int _luaQuotaTableRemove(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2737,7 +3016,7 @@ static int _luaQuotaTableRemove(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_TABLE_REMOVE);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2748,7 +3027,7 @@ static int _luaQuotaTableRemove(lua_State* lua) {
  * rawlen); huge ranges also hit the stack-growth allocator cap. */
 static int _luaQuotaTableUnpack(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2779,7 +3058,7 @@ static int _luaQuotaTableUnpack(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_TABLE_UNPACK);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2792,7 +3071,7 @@ static int _luaQuotaTableUnpack(lua_State* lua) {
  * libraries) — installation is guarded in _luaQuotaInstallWrappers. */
 static int _luaQuotaUtf8Subject(lua_State* lua, const char* origKey) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2805,7 +3084,7 @@ static int _luaQuotaUtf8Subject(lua_State* lua, const char* origKey) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, origKey);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2828,7 +3107,7 @@ static int _luaQuotaUtf8Offset(lua_State* lua) {
  * O(len); plain number arguments are O(1) and delegate uncharged). */
 static int _luaQuotaTonumber(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2841,7 +3120,7 @@ static int _luaQuotaTonumber(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_TONUMBER);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2853,7 +3132,7 @@ static int _luaQuotaTonumber(lua_State* lua) {
  * pointer/number compare that delegates uncharged. */
 static int _luaQuotaRawequal(lua_State* lua) {
 	struct mScriptEngineContextLua* luaContext = lua_touserdata(lua, lua_upvalueindex(1));
-	int trip = _luaQuotaTimeTrip(lua, luaContext);
+	int trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}
@@ -2869,7 +3148,7 @@ static int _luaQuotaRawequal(lua_State* lua) {
 		}
 	}
 	int nres = _luaQuotaCallOrig(lua, _LUAQ_ORIG_RAWEQUAL);
-	trip = _luaQuotaTimeTrip(lua, luaContext);
+	trip = _luaQuotaTimeTrip(lua, luaContext, false);
 	if (trip) {
 		return trip;
 	}

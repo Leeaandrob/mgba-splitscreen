@@ -10,7 +10,14 @@
 // per-frame budget is intact afterwards) and the FIX3b throttled wrapper
 // clock checkpoint (u5: the socket E2E's byte-wise verify_bytes frame
 // completes under the default quota instead of timing out on clock-read
-// platform cost). Synthetic scripts only, no ROM.
+// platform cost), plus the FIX4 repeated-segment instance model with the
+// forced post-delegation pattern clock check (v: repeated sequential
+// dangerous segments are charged per closing instance — the re-review probe
+// ^(a*a*c)^5a*a*d over (a^12c)^5a^12b ran 544 ms/call uncharged because six
+// identical segments deduplicated into one ~546-attempt term — at DEFAULT
+// quota in frames, at load, through gmatch, across R/k variants, with
+// legitimate repeated-segment patterns still passing). Synthetic scripts
+// only, no ROM.
 //
 // Any failed assertion throws; the runner reports the error and exits nonzero.
 
@@ -1486,7 +1493,269 @@ export async function runQuotaProof(Module, syntheticSource) {
       }
     }
 
-    result.asserts = 'all scenarios a-u (incl. u5) passed';
+    // ---- v. FIX4: repeated sequential dangerous segments, per-instance charge ----
+    {
+      // The FIX4 re-review probe: s = rep(rep("a",12).."c",5) ..
+      // rep("a",12).."b", pat = "^"..rep("a*a*c",5).."a*a*d" — six
+      // sequential dangerous segments, all with the SAME intersection
+      // {a} and count 2. The old estimator kept only a per-byte peak
+      // and deduplicated candidates by bitmap, so the six collapsed
+      // into ONE term (6 runs x binomial(14,2) = 546 attempts) while
+      // the partition bound is ~binomial(14,2)^6 = 91^6 = 5.7e11:
+      // 544 ms per anchored call, 4.1 s unanchored, 1443 ms for the
+      // load-time R=14 variant — all with quotaErrors 0 (the FIX3b
+      // throttle also never re-read the clock after delegation: few
+      // calls, few charged units). FIX4 registers one INSTANCE per
+      // closing (identical sequential segments multiply: term =
+      // 546 x 91^5 = 3.4e12, early-exit once past the budget) and the
+      // pattern wrappers force one real clock read after delegating.
+      // Arithmetic per variant (anchored, count 2, E = 2):
+      // term = k-runs x C(R+2,2) x C(R+2,2)^(k-1):
+      //   R=12, k=6: 546 x 91^5  = 3.4e12
+      //   R=14, k=6: 720 x 120^5 = 1.8e13   (load: 50M budget, still 350x over)
+      //   R=8,  k=5: 225 x 45^4  = 9.2e8
+      //   R=6,  k=6: 168 x 28^5  = 2.9e9
+      //   R=20, k=3: 693 x 231^2 = 3.7e7    (7x over the 5M frame budget)
+      //   distinct control: C(32,2)^3 = 496^3 = 1.2e8 (three DIFFERENT
+      //   segments — was already contained pre-FIX4; regression guard)
+
+      // v1: anchored repeated probe rotating find/match/gsub per frame.
+      {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          's = string.rep(string.rep("a", 12) .. "c", 5) .. string.rep("a", 12) .. "b"',
+          'pat = "^" .. string.rep("a*a*c", 5) .. "a*a*d"',
+          'callbacks:add("frame", function()',
+          '  local v = (frame_n or 0) + 1',
+          '  frame_n = v',
+          '  if v % 3 == 1 then',
+          '    return s:find(pat)          -- the exact re-review probe, anchored',
+          '  elseif v % 3 == 2 then',
+          '    return string.match(s, pat)',
+          '  else',
+          '    return string.gsub(s, pat, "x")',
+          '  end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const hostFrames = readGlobal('host_frames');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const code = stat(STAT.LAST_ERROR_CODE);
+        const msg = copyLastError();
+        expect(hostFrames >= 20, 'scenario v1: frames must keep advancing', { hostFrames });
+        expect(quotaErrors >= 20, 'scenario v1: every frame must end in a quota error', { quotaErrors });
+        expect(code === ERR.QUOTA_INSTR, 'scenario v1: error code should be quota-instructions', { code });
+        expect(msg.text.includes('MGS_QUOTA') && msg.text.includes('instruction'),
+          'scenario v1: message should carry the MGS_QUOTA instruction marker', msg);
+        expect(ms20 < 2000, 'scenario v1: contained (one uncontained call was 544 ms)', { ms20 });
+        result.scenarios.v1_repeated_anchored = {
+          probe: 'rotate s:find/string.match/string.gsub of ^(a*a*c)^5a*a*d over (a^12c)^5a^12b, DEFAULT quota',
+          quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
+        };
+      }
+
+      // v2: the same shape WITHOUT the '^' anchor (every start position
+      // is a start of the partition tree: E = 3). One uncontained call
+      // measured 4.1 s.
+      {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          's = string.rep(string.rep("a", 12) .. "c", 5) .. string.rep("a", 12) .. "b"',
+          'pat = string.rep("a*a*c", 5) .. "a*a*d"',
+          'callbacks:add("frame", function()',
+          '  return s:find(pat)',
+          'end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const hostFrames = readGlobal('host_frames');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const code = stat(STAT.LAST_ERROR_CODE);
+        expect(hostFrames >= 20, 'scenario v2: frames must keep advancing', { hostFrames });
+        expect(quotaErrors >= 20, 'scenario v2: every frame must end in a quota error', { quotaErrors });
+        expect(code === ERR.QUOTA_INSTR, 'scenario v2: error code should be quota-instructions', { code });
+        expect(ms20 < 2000, 'scenario v2: contained (one uncontained call was 4.1 s)', { ms20 });
+        result.scenarios.v2_repeated_unanchored = {
+          probe: 's:find((a*a*c)^5a*a*d) unanchored, DEFAULT quota',
+          quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
+        };
+      }
+
+      // v3: the load-time variant (R=14, k=6): the top-level chunk
+      // builds the fixture and calls find — the load (50M/500 ms
+      // budget) must FAIL contained, fast, and the host must stay
+      // alive (a good load right after). Was rc 0 after 1443 ms.
+      {
+        const t0 = performance.now();
+        const rc = restart([
+          'local s = string.rep(string.rep("a", 14) .. "c", 5) .. string.rep("a", 14) .. "b"',
+          'local pat = "^" .. string.rep("a*a*c", 5) .. "a*a*d"',
+          'return s:find(pat)',
+        ].join('\n'));
+        const loadMs = performance.now() - t0;
+        expect(rc === -4, 'scenario v3: the repeated-segment load must fail contained', { rc, loadMs });
+        expect(loadMs < 2000,
+          'scenario v3: the contained load must be fast (the estimator rejects before the matcher runs)',
+          { loadMs });
+        const code = stat(STAT.LAST_ERROR_CODE);
+        expect(code === ERR.QUOTA_INSTR,
+          'scenario v3: the load failure must classify as quota-instructions', { code });
+        const msg = copyLastError();
+        expect(msg.text.includes('MGS_QUOTA') && msg.text.includes('instruction'),
+          'scenario v3: the message must carry the MGS_QUOTA instruction marker', msg);
+        expect(load('v3_ok = 5') === 0,
+          'scenario v3: a good load must succeed right after (host alive)');
+        expect(readGlobal('v3_ok') === 5,
+          'scenario v3: the good load must have actually run', { v3ok: readGlobal('v3_ok') });
+        result.scenarios.v3_load_repeated = {
+          probe: 'top-level s:find(^(a*a*c)^5a*a*d) with R=14/k=6 (load budget 50M/500 ms)',
+          loadRc: rc, loadMs, lastErrorCode: code, goodLoadAfter: readGlobal('v3_ok'),
+        };
+      }
+
+      // v4: gmatch on the unanchored v2 shape — the iterator's FIRST
+      // call carries the full term (every start position), so the
+      // per-frame first-iteration call must be rejected every frame.
+      {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          's = string.rep(string.rep("a", 12) .. "c", 5) .. string.rep("a", 12) .. "b"',
+          'pat = string.rep("a*a*c", 5) .. "a*a*d"',
+          'callbacks:add("frame", function()',
+          '  local it = s:gmatch(pat)',
+          '  return it()                 -- first iteration charges the full term',
+          'end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const hostFrames = readGlobal('host_frames');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const code = stat(STAT.LAST_ERROR_CODE);
+        expect(hostFrames >= 20, 'scenario v4: frames must keep advancing', { hostFrames });
+        expect(quotaErrors >= 20, 'scenario v4: every frame must end in a quota error', { quotaErrors });
+        expect(code === ERR.QUOTA_INSTR, 'scenario v4: error code should be quota-instructions', { code });
+        expect(ms20 < 2000, 'scenario v4: contained, fast', { ms20 });
+        result.scenarios.v4_gmatch_repeated = {
+          probe: 'first iteration of s:gmatch((a*a*c)^5a*a*d) per frame, DEFAULT quota',
+          quotaErrors, hostFrames, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
+        };
+      }
+
+      // v5: R/k variants + a distinct-segments control, rotating per
+      // frame (built at load; every call must be rejected, including
+      // the control — three DISTINCT dangerous segments, which the old
+      // candidate product already contained and the instance model
+      // must keep containing: 496^3 = 1.2e8 > 5M).
+      {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          'local function mk(R, k)',
+          '  return string.rep(string.rep("a", R) .. "c", k - 1) .. string.rep("a", R) .. "b",',
+          '      "^" .. string.rep("a*a*c", k - 1) .. "a*a*d"',
+          'end',
+          's1, p1 = mk(8, 5)             -- 225 x 45^4  = 9.2e8 > 5M',
+          's2, p2 = mk(6, 6)             -- 168 x 28^5  = 2.9e9 > 5M',
+          's3, p3 = mk(20, 3)            -- 693 x 231^2 = 3.7e7 > 5M',
+          's4 = string.rep("a", 30) .. "c" .. string.rep("b", 30) .. "d" .. string.rep("e", 30) .. "f"',
+          'p4 = "^" .. "a*a*c" .. "b*b*d" .. "e*e*g"   -- distinct: 496^3 = 1.2e8 > 5M',
+          'callbacks:add("frame", function()',
+          '  local v = (frame_n or 0) + 1',
+          '  frame_n = v',
+          '  local m = v % 4',
+          '  if m == 1 then return s1:find(p1)',
+          '  elseif m == 2 then return s2:find(p2)',
+          '  elseif m == 3 then return s3:find(p3)',
+          '  else return s4:find(p4) end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const hostFrames = readGlobal('host_frames');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const code = stat(STAT.LAST_ERROR_CODE);
+        const frameN = readGlobal('frame_n');
+        expect(hostFrames >= 20, 'scenario v5: frames must keep advancing', { hostFrames });
+        expect(frameN >= 20, 'scenario v5: the probe callback must have run every frame', { frameN });
+        expect(quotaErrors >= 20, 'scenario v5: every variant call must be rejected (quota error per frame)', { quotaErrors });
+        expect(code === ERR.QUOTA_INSTR, 'scenario v5: error code should be quota-instructions', { code });
+        expect(ms20 < 2000, 'scenario v5: contained, fast', { ms20 });
+        result.scenarios.v5_rk_variants = {
+          probe: 'rotate (R=8,k=5) (R=6,k=6) (R=20,k=3) repeated + distinct-segments control, DEFAULT quota',
+          quotaErrors, hostFrames, frameN, ms20, msPerFrame: ms20 / 20, lastErrorCode: code,
+        };
+      }
+
+      // v6: legitimate repeated-segment patterns keep passing with
+      // exact results (fresh context, zero errors of any kind). The
+      // per-instance factors stay small on matching shapes: the
+      // repeated-match probe costs 18 x 6^2 = 648, the distinct-match
+      // probe 15^3 = 3375, the date pattern over 100 dates
+      // 2700 x 5 = 13500 — all far under the 5M frame budget, let
+      // alone the 50M load budget the checks run under.
+      {
+        const rc = restart([
+          'v6_checks = 0',
+          'v6_failed = 0',
+          'local function chk(cond)',
+          '  v6_checks = v6_checks + 1',
+          '  if not cond then v6_failed = v6_failed + 1 end',
+          'end',
+          // repeated segments that MATCH, at exact start/end
+          'local rs = string.rep("aac", 3)',
+          'local rp = "^" .. string.rep("a*a*c", 3) .. "$"',
+          'local f1, f2 = rs:find(rp)',
+          'chk(f1 == 1 and f2 == 9)',
+          'chk(rs:match(rp) == rs)',
+          // distinct sequential segments that MATCH (the closer is the
+          // subject\'s own last byte, unlike v5\'s failing-suffix control)
+          'local ds = string.rep("a", 4) .. "c" .. string.rep("b", 4) .. "d" .. string.rep("e", 4) .. "f"',
+          'local dp = "^a*a*cb*b*de*e*f$"',
+          'local d1, d2 = ds:find(dp)',
+          'chk(d1 == 1 and d2 == #ds)',
+          'chk(ds:match(dp) == ds)',
+          // a small gmatch over a repeated-segment pattern
+          'do',
+          '  local gn = 0',
+          '  local last',
+          '  for w in rs:gmatch("a*a*c") do gn = gn + 1 last = w end',
+          '  chk(gn == 3 and last == "aac")',
+          'end',
+          // a date pattern (two closing %d+ segments + one trailing)
+          // over a moderate multi-date text: find/match/gsub exact
+          'do',
+          '  local parts = {}',
+          '  for i = 1, 100 do',
+          '    parts[i] = "2026-12-" .. string.format("%02d", (i - 1) % 28 + 1)',
+          '  end',
+          '  local dtext = table.concat(parts, " ")',
+          '  local p1, p2 = dtext:find("(%d+)-(%d+)-(%d+)")',
+          '  chk(p1 == 1 and p2 == 10)',
+          '  local y, m, d = dtext:match("(%d+)-(%d+)-(%d+)")',
+          '  chk(y == "2026" and m == "12" and d == "01")',
+          '  local gsubbed, gcnt = dtext:gsub("(%d+)-(%d+)-(%d+)", "Y-M-D")',
+          '  chk(gcnt == 100)',
+          '  chk(gsubbed == ("Y-M-D "):rep(99) .. "Y-M-D")',
+          'end',
+        ].join('\n'));
+        expect(rc === 0, 'scenario v6: the fidelity script should load', { rc });
+        const checks = readGlobal('v6_checks');
+        const failed = readGlobal('v6_failed');
+        expect(failed === 0 && checks === 9,
+          'scenario v6: every legitimate repeated-segment check must pass exactly',
+          { checks, failed });
+        const errors = stat(STAT.ERROR_COUNT);
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT);
+        expect(errors === 0 && quotaErrors === 0,
+          'scenario v6: a legitimate repeated-segment script must record zero errors',
+          { errors, quotaErrors });
+        result.scenarios.v6_legit_fidelity = {
+          checks, failed, errorCount: errors, quotaErrorCount: quotaErrors,
+        };
+      }
+    }
+
+    result.asserts = 'all scenarios a-v passed';
     return result;
   } finally {
     if (watchdog) clearTimeout(watchdog);

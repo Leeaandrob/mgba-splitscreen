@@ -45,10 +45,25 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    collectgarbage (live-heap-bytes/16 for 'collect'/'step'), string.rep
  *    (estimated result size/16), string.find/match/gmatch/gsub (a pattern
  *    charge model: base subject/16 + pattern/16, plus a backtracking term
- *    computed by parsing the pattern into items and bounding the attempts
- *    as binomial(R+E, E) summed over every matching subject run R (E =
- *    quantified-item count), sequential dangerous segments multiplying —
- *    a conservative worst case, so some fast
+ *    computed by parsing the pattern into items. Every time a run of
+ *    quantified items that can all consume a byte is CLOSED by a failing
+ *    suffix (a mandatory item or '+' that cannot consume it, %b, a
+ *    backreference, '$', or the end-of-pattern flush with a mandatory
+ *    item still following), that closing registers one dangerous-segment
+ *    INSTANCE — snapshots of one segment seen from several bytes dedup
+ *    into one instance, sequential closings do NOT (a repeated (a*a*c)
+ *    registers one instance per repetition). The term is the largest
+ *    instance's run-sum — sum over every matching subject run R of
+ *    binomial(R+E, E), E = the quantified-item count + 1 when every
+ *    start is tried (unanchored find/match/gsub, always gmatch) + 1
+ *    again for a backreference — multiplied by
+ *    binomial(maxRun+count, count) for every other instance, so
+ *    identical sequential segments multiply instead of deduplicating
+ *    into one candidate; single-instance patterns keep exactly the
+ *    run-sum-only term. Subject scans are cached per distinct
+ *    (bitmap, count) shape (at most 8; the 9th saturates) and the
+ *    instance list is capped (1024; beyond saturates) — a conservative
+ *    worst case, so some fast
  *    legitimate calls are rejected too; plain find charges the literal
  *    scan shape; gmatch charges base at creation and every iterator step
  *    through a wrapper closure (iterators created while no limit is armed
@@ -86,7 +101,15 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    at most 255 light wrapper calls or < 4096 charged units can pass an
  *    already-tripped deadline before the next read catches it — the count
  *    hook (10k instructions) and allocator (>= 64 KiB) checkpoints are
- *    unchanged and unthrottled. Measured rationale (wasm build, where
+ *    unchanged and unthrottled — EXCEPT the pattern wrappers since
+ *    FIX4: their POST-delegation checkpoint forces a real clock read
+ *    (and restarts the window), because a single underestimated
+ *    matcher call is exactly the shape the throttle cannot see (few
+ *    calls, few charged units, so neither arm ever crosses) while the
+ *    delegated call can burn hundreds of milliseconds inside one C
+ *    call no other checkpoint reaches; pattern calls are rare and
+ *    heavy enough that one read each is noise, and the u5 byte-verify
+ *    loop never calls them. Measured rationale (wasm build, where
  *    clock_gettime crosses into JS/performance.now): the socket E2E's
  *    byte-wise verify loop — data:byte(i) twice per byte over 64 KiB,
  *    131k wrapper calls / 262k clock reads per frame, ~0.7M charged
