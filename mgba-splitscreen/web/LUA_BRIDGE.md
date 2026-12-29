@@ -194,8 +194,9 @@ Every Lua engine context in this fork is bounded (engine side:
     identical instances hit the cache (no rescans), and the instance
     list is capped at 1024 (beyond saturates).
     Calibrated against native Lua: anchored `a*a*c` over an `'a'` run of
-    4000 makes ~`binomial(4002,2)` = 8M attempts (~45 ms native), so the
-    default 5M budget rejects `R > ~3162` before delegating; the
+    4000 makes ~`binomial(4002,2)` = 8M attempts (~45 ms native); since
+    FIX9 the partitions term carries the `× W` factor (`×5` for `a*a*c`),
+    so the default 5M budget rejects `R > ~1413` before delegating; the
     12-star probe (`R=48`) is astronomically over. Runs without a failing
     suffix are linear (`R/16`); **since FIX6 EVERY unanchored pattern is
     additionally charged the literal-scan shape** `F × W` —
@@ -232,23 +233,53 @@ Every Lua engine context in this fork is bounded (engine side:
     47.4M fits the 50M LOAD budget — while the matcher compares up to
     295 bytes per `%1` at every start, **1124 ms at load**; `W` =
     592 + 147×295 = 43,957 charges `F × W` = 3,516,560,000 and the
-    precharge rejects before the matcher runs). The bounded length is
-    a single O(#items) walk that runs only when the pattern has a
-    backreference (no-backref patterns keep `W = #pattern` exactly,
-    so every FIX7 charge is unchanged): CHAR quant 0/`?` contributes
-    1 to the enclosing capture, quant `* + -`/`%b` make it VARIABLE,
-    `%f`/`$` are zero-width, `()` position captures consume a capture
-    number but push NO frame and are never backref targets (the parser
-    consumes both parens, so no `)` item follows — a frame would never
-    pop and would desynchronize the stack; numbers > 9 are not backref
-    targets either), nested captures accumulate (on close the
-    child's length adds to the parent frame — `((a^25)%2)` has
-    capture1 length 50), and a `%k` whose capture is variable /
-    a position capture / unclosed / unknown adds 0 and marks the
-    enclosing capture VARIABLE (the segment model already charges
-    variable captures; invalid/unfinished backrefs error cheaply in
-    stock Lua on first reach, and the delegation keeps stock's own
-    error). All length additions saturate; the open-capture stack is
+    precharge rejects before the matcher runs). **Since FIX9 a
+    VARIABLE capture charges its mandatory MINIMUM length instead of
+    0**: `(b*a^295)%1×147b` over `a`^80000 has `#pattern` 594 and
+    `F × 594` = 47,520,000 fits the load budget, but the capture's
+    mandatory `a^295` content made every `%1` compare 295 bytes at
+    every start, **1128 ms at load**; `W` = 594 + 147×295 = 43,959
+    charges `F × W` = 3,516,720,000. **Since FIX9 the two shapes also
+    COMPOSE as a product**: `term = max(segmentTerm × W, F × W)`,
+    where `segmentTerm` is the dangerous-partitions term (instances
+    or suffix candidates; the linear `R/16` candidate term is not
+    multiplied, and the gmatch per-iteration term carries the same
+    factor) — every partition walks up to `W` suffix item steps
+    before failing, so charging partitions alone let `^a*a*a^500b`
+    over an `a` run sized to fit the partition term (frame `R`=2000:
+    `binomial(2002,2)` = 2,003,001 < 5M; load `R`=9000: 40,513,501 <
+    50M) burn partitions × suffix steps, **1025 ms/frame and 19.9 s
+    at load**, and the frontier-closer variant `^a*a*a^500%f[%z]b`
+    **568 ms**; the product charges 2,003,001 × 505 = 1,011,515,505
+    and 40,513,501 × 505 = 20,459,318,005. No suffix-position
+    tracking: the full `W` multiplies even when the suffix precedes
+    the segment or sits behind a frontier that fails before it is
+    walked — one conservative dimension instead of another estimator
+    axis, no new cap. The calibrated shapes survive because the
+    literal term dominates them (y: the `b*` instance runSum is 0
+    floored to 1, product = `W`; x3: segment 3 × `W` 1003 under the
+    31M literal c1) or the segment term is tiny against the budget
+    (v6 date ~13,500 × `W` 19; x7 anchored `^b*`+`a^5000` segment
+    2 × `W` 5003); small patterns pay `W`× more segment charge
+    (`a*a*c` ×5), documented conservative worst case. The capture
+    lengths come from a single O(#items) walk that runs only when
+    the pattern has a backreference (no-backref patterns keep
+    `W = #pattern` exactly): every frame tracks BOTH a maximum and a
+    mandatory minimum — CHAR quant 0: min+1/max+1, `?`: min+0/max+1,
+    `+`: min+1 and VARIABLE, `*`/`-`: min+0 and VARIABLE, `%b`:
+    min+2 and VARIABLE, `%f`/`$` zero-width; `()` position captures
+    consume a capture number but push NO frame and are never backref
+    targets (the parser consumes both parens, so no `)` item
+    follows — a frame would never pop and would desynchronize the
+    stack; numbers > 9 are not backref targets either); nested
+    captures accumulate (on close the child's minimum always adds to
+    the parent minimum, its maximum when bounded — `((a^25)%2)` has
+    capture1 length 50, `((b*a^20)%2)` capture1 minimum 40); a `%k`
+    to a closed capture adds its maximum (bounded) or minimum
+    (variable) to `W`, and a `%k` to a position/unclosed/unknown
+    capture adds 0 and marks the enclosing capture VARIABLE
+    (invalid/unfinished backrefs error cheaply in stock Lua on first
+    reach, and the delegation keeps stock's own error). All length additions saturate; the open-capture stack is
     capped at 64 frames (Lua itself errors past 32 captures, so no
     legitimate pattern is affected) and beyond it `W` saturates — the
     saturated width rejects in the precharge with the quota error
@@ -312,7 +343,7 @@ Every Lua engine context in this fork is bounded (engine side:
     computed at most once per parse, memcpy after — `rep("%a*")`
     patterns used to loop 256 ctype tests per item) —
     with unchanged semantics (same instances, peaks and terms for every
-    pattern; the a–z proof rows are the regression net). Patterns
+    pattern; the a–aa proof rows are the regression net). Patterns
     longer than 16384 bytes, and **since FIX6 pattern subjects
     (the effective subject of find/match/gsub, the whole subject of
     gmatch creation, the subject of a lazy gmatch iteration) longer
@@ -593,7 +624,7 @@ After building, from the repository root:
 
 ```sh
 node mgba-splitscreen/web/proof/proof-node.mjs          # wave-2 regression
-node mgba-splitscreen/web/proof/quota-proof-node.mjs    # wave-3 quota proof (a-z)
+node mgba-splitscreen/web/proof/quota-proof-node.mjs    # wave-3 quota proof (a-aa)
 ```
 
 Browser (Chromium headless via Playwright; reuse `proof-browser.mjs` with
@@ -1011,6 +1042,58 @@ inline synthetic scripts only (no ROM) and asserts every scenario:
     a, b, a), anchored `^(a^100)%1$` over `a`^200, and the invalid
     backref `pcall(string.match, "aaa", "%1")` failing with stock's
     own "invalid capture index %1" message through the delegation.
+- **aa. variable-capture minimum + segment × width product (FIX9)**
+  — the re-review HOLD, three composition escapes of the
+  `max(segmentTerm, F × W)` model with `W` adding 0 for a variable
+  capture: **(1)** `(b*a^295)%1×147b` over `a`^80000 (`#pattern`
+  594, `F × 594` = 47,520,000 fits the load budget, every `%1`
+  comparing the mandatory 295 bytes — **1128 ms at load**); **(2)**
+  `^a*a*a^500b` over an `a` run sized so partitions fit the budget
+  (anchored literal term only the `W/16` floor; every partition
+  walking the ~500-item suffix — **1025 ms/frame, 19.9 s at
+  load**); **(3)** `^a*a*a^500%f[%z]b`, same product through a
+  frontier closer (**568 ms**). FIX9 charges a variable capture's
+  mandatory MINIMUM length in `W` and composes
+  `term = max(segmentTerm × W, F × W)` (linear `R/16` term not
+  multiplied; no suffix-position tracking):
+  - **aa1** escape 1 containment frame+load: 20/20 quota errors in
+    frames; load find/match/gsub/gmatch-first `rc -4` each, fast
+    (was 1128 ms), good load after;
+  - **aa2** escape 1 scaled FITTING frame+load: `(b*a^20)%1×20b`
+    over `a`^10000 (`W` = 465, `F × W` = 4,650,000 of 5M) 20/20
+    exact, zero quota errors; `(b*a^20)%1×25b` over `a`^80000
+    (`W` = 575, `F × W` = 46,000,000 of 50M) loads `rc 0` exact;
+  - **aa3** escape 2 containment frame+load: `^a*a*a^500b` over
+    `a`^2000 (partitions 2,003,001 fit the old term; product
+    1,011,515,505) 20/20 quota; over `a`^9000 at load
+    (partitions 40,513,501; product 20,459,318,005) `rc -4` fast
+    (was 19.9 s);
+  - **aa4** escape 2 scaled FITTING frame+load: `^a*a*a^40b` over
+    `a`^450 (101,926 × 45 = 4,586,670 of 5M) 20/20 exact, zero
+    quota errors; `^a*a*a^25b` over `a`^1800 (1,622,701 × 30 =
+    48,681,030 of 50M) loads `rc 0` exact inside the deadline;
+  - **aa5** escape 3 containment + scaled fitting:
+    `^a*a*a^500%f[%z]b` over `a`^2000/`a`^9000 contained
+    frame+load (product 1,023,533,511 / 20,702,399,011);
+    `^a*a*a^34%f[%z]b` over `a`^450 (101,926 × 45 = 4,586,670)
+    20/20 exact, zero quota errors;
+  - **aa6** variants: `(a^295b+)%1×147b` (min 296 — a leading `b+`
+    would BE the gate item, `F` = 0, genuinely cheap), `(b-a^295)`,
+    `([b]*a^295)`, nested `((b*a^295))` load-contained;
+    **inner-backref discriminating** `((b*a^20)%2)%1×20b` over
+    `a`^10000 (`W` = 69 + 20 + 20×40 = 889, `F × W` = 8,890,000
+    must trip — variable-adds-0 would fit at 690,000);
+    **unanchored product discriminating** `a*a*a^500b` over `a`^200
+    (runSum 1,373,701 fits the old term; ×505 = 693,719,005);
+    gmatch product (creation fits, first iteration trips);
+    frontier-before-suffix `^a*a*%f[%z]a^500b` contained
+    (conservative product: the frontier fails before the suffix
+    walk, charged anyway);
+  - **aa7** legitimate fidelity, frame callback, zero errors, 8
+    exact checks: `(b*a^20)%1` over `a`^40, `(b+aaa) %1`,
+    `((b*aaa)%2)%1` over `a`^12, `(%b()a^20)%1` (capture min 22),
+    `^a*a*a^40b` over `a`^42b, `^a*a*a^34%f[%b]b` over `a`^36b,
+    `a*a*c` over "aac", date `(%d+)-(%d+)-(%d+)` exact.
 
 The wave-2 proof (`proof.mjs` family) continues to run unchanged as a
 regression gate.
@@ -1716,6 +1799,78 @@ with `W` in place of `#pattern`: a bounded-capture needle-shaped pattern
 repeated by backreferences can be rejected while a real match would
 compare cleanly; z2/z4 pin the fitting side.
 
+## FIX9 measured gate run (2026-12-29, same machine/toolchain: nobara-pc, emcc 7.0.5, node v25.4.0)
+
+This round covers the FIX9 re-review HOLD — three composition escapes:
+a variable capture's backreferences now charge its mandatory MINIMUM
+length in `W` (`(b*a^295)%1×147b` over `a`^80000 fit the load budget
+at `F × #pattern` = 47,520,000 and burned **1128 ms at load**), and
+the dangerous-segment partitions term is multiplied by the attempt
+width, `term = max(segmentTerm × W, F × W)` (`^a*a*a^500b` sized to
+fit the partition term burned **1025 ms/frame and 19.9 s at load**;
+the frontier-closer variant `^a*a*a^500%f[%z]b` **568 ms**). The
+linear `R/16` candidate term is not multiplied and there is no
+suffix-position tracking — the full `W` multiplies even when the
+suffix precedes the segment or sits behind a frontier that fails
+first (documented conservative bound, one dimension, no new cap).
+
+**Build**: `source ~/emsdk/emsdk_env.sh && bash
+mgba-splitscreen/web/build.sh` exit 0; wasm **1,213,144 B** (+592 B
+over the FIX8 1,212,552), js 73,316 B (unchanged).
+
+**Node quota proof** (`quota-proof-node.mjs`, scenarios a–aa, 2 runs,
+both exit 0; run 1 / run 2):
+
+| Scenario | Measured |
+| --- | --- |
+| aa1 | frame `(b*a^295)%1×147b`/`a`^80000 rotate: **20/20 quota, 0.68 / 0.69 ms/frame**; load find/match/gsub/gmatch-first: **`rc -4` each, 1.20–1.28 / 1.19–1.25 ms** (was 1128), good load after `rc 0` |
+| aa2 | frame scaled FITTING `(b*a^20)%1×20b`/`a`^10000 (charge 4,650,000 of 5M): **20/20 exact, 0 quota errors, 4.28 / 4.54 ms/frame**; load scaled `(b*a^20)%1×25b`/`a`^80000 (46,000,000 of 50M): **`rc 0` exact, 36.6–37.0 / 37.9–39.2 ms** |
+| aa3 | frame `^a*a*a^500b`/`a`^2000 rotate: **20/20 quota, 0.62 / 0.62 ms/frame** (was 1025); load over `a`^9000: **`rc -4` each, 0.66–0.67 / 0.67–0.70 ms** (was 19.9 s) |
+| aa4 | frame scaled FITTING `^a*a*a^40b`/`a`^450 (product 4,586,670 of 5M): **20/20 exact, 0 quota errors, 23.65 / 23.63 ms/frame**; load scaled `^a*a*a^25b`/`a`^1800 (48,681,030 of 50M): **`rc 0` exact, 258.5–258.9 / 255.5–263.2 ms** |
+| aa5 | frame `^a*a*a^500%f[%z]b`/`a`^2000: **20/20 quota, 0.63 / 0.64 ms/frame** (was 568); load `a`^9000 **`rc -4`, 0.67–0.68 ms**; scaled FITTING `^a*a*a^34%f[%z]b`/`a`^450: **20/20 exact, 0 quota, 21.69 / 21.60 ms/frame** |
+| aa6 | load variants `(a^295b+)`/`(b-a^295)`/`([b]*a^295)`/`((b*a^295))` **`rc -4`, 1.17–1.32 ms**; inner-backref discriminating frame **20/20 quota, 0.44 / 0.43 ms/frame**; unanchored product **20/20 quota, 0.63 / 0.65**; gmatch first iteration **`rc -4`, 0.63 / 0.62 ms**; frontier-before-suffix **20/20 quota, 0.62 / 0.64** |
+| aa7 | fidelity **8/8 exact, 0 errors** (variable-capture backref, `%b` in capture, segment+literal, frontier, date) |
+| s, v6, w8, x7, z6 | **94/94**, **9/9**, **11/11**, **21/21**, **12/12** — 0 failed, 0 errors (both runs; no a–z scenario broke) |
+| y1, z2 | re-measured fitting pins: y1 **20/20 exact, 0 quota, 27.05 / 27.27 ms/frame**; z2 **20/20 exact, 0 quota, 4.21 / 4.30 ms/frame** |
+| rest a–aa | full suite asserted `all scenarios a-aa passed` in both runs, exit 0 both |
+
+**Socket node** (`socket-node.mjs`, unmodified): exit 0,
+`sandbox_ok 1, surface_ok 1`. **Wave-2 counter** (`proof-node.mjs`):
+exit 0, counter **0→601/600**.
+
+**Socket E2E** (arcade, `FORK_WEB_DIR` = this worktree, dist copies
+the 1,213,144 B wasm / 73,316 B js measured above): PASS exit 0, 2
+runs — pingMs 796.0 / 795.9 (rttAvg 15.92 / 15.92 ms), bwMs 148.1 /
+176.3 (1.69 / 1.42 MiB/s), counters hostSent 478, hostRecv 275912,
+guestSent 275912, guestRecv 478, hostEof 2, errors 0, reconnect
+16/15/15/16 exact in both runs.
+
+**Honest scope notes**: (1) no a–z scenario broke — the product only
+multiplies the dangerous-partitions term, and the calibrated shapes
+are literal-dominated (y/x3) or tiny-segment (v6/x7); the aa4/aa5
+scaled pins show a fitting product charge buys ~24 ms/frame and
+~259 ms at load, inside both deadlines. (2) The first aa6 draft
+pinned `(b+a^295)%1×147b` as containment and the proof correctly
+rejected the fixture: a leading `b+` is the gate item (`F` = 0 over
+an all-`a` subject, the matcher dies on the first byte — genuinely
+cheap, load `rc 0` in 2.6 ms); the variant now uses `(a^295b+)`
+(gate `a`, min 296, same arithmetic). (3) Conservative widening is
+documented, not hidden: small patterns pay `W`× more segment charge
+(`a*a*c` ×5, frame reject threshold `R` ~3162 → ~1413), and the
+frontier-before-suffix shape is charged for a suffix walk that
+never happens (aa6). (4) Executor: opencode (glm-5.3) hit its weekly
+usage limit before starting this round, so the coordinator
+implemented FIX9 directly from the preserved prompt
+(`fix9-opencode-prompt.md` in the coordinator workspace) and ran
+every gate; no executor diff was audited because none was produced.
+(5) Two extra verification runs under heavy machine contention
+(load average ~8–19 from parallel fronts) flaked on the
+timing-sensitive x4 find-loop (`loops: 0` — the 9×1 MiB estimator
+scans tripped the 50 ms frame deadline before the first find
+returned); the FIX9 charge on that shape is +63 units (segment floor
+1 × `W` 64) and the suite passed a–aa on the two gate runs above
+and again on a fifth run under load average ~19.
+
 ## Third-party attribution (MIT)
 
 
@@ -1778,9 +1933,14 @@ source comment at the adapted functions.
   set would succeed at many endpoints. **Since FIX6 the worst case is
   wider in four more places**: a long literal run behind a can-empty
   quantifier prefix is charged `F × W` (divisor 1 since FIX7,
-  expanded width `W = #pattern +` the bounded capture length of
-  every backreference item since FIX8 — a repeated backreference
-  widens each attempt beyond the pattern bytes)
+  expanded width `W = #pattern +` the bounded (maximum) or mandatory
+  (minimum, variable capture) capture length of every backreference
+  item since FIX8/FIX9 — a repeated backreference widens each attempt
+  beyond the pattern bytes; since FIX9 the dangerous-segment
+  partitions term is also multiplied by `W`, so a segment pattern
+  with a long suffix — or a suffix behind a frontier that fails
+  before it is walked — can be rejected while the real match would
+  be fast, the proof's aa4/aa5/aa7 pinning the fitting side)
   even when the one true
   match would compare cleanly (the proof's x7 pins the small/anchored
   passing sides; w8's 5000-byte PATTERN needle passes a load at

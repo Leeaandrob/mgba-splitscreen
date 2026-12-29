@@ -86,7 +86,20 @@
 // deadline proof) and legitimate backref patterns — nested captures,
 // position-capture numbering, gmatch backrefs, stock's own
 // invalid-capture-index error through the delegation — passing
-// exactly in a frame callback). Synthetic scripts
+// exactly in a frame callback), plus the FIX9 composition charges
+// (aa: a VARIABLE capture's backreferences charge its mandatory
+// MINIMUM length — (b*a^295)%1x147b over a^80000 fit the load budget
+// at F*plen = 47.52M while every %1 compared the mandatory 295 bytes,
+// 1128 ms at load — and the dangerous-segment partitions term is
+// MULTIPLIED by the attempt width W, term = max(segmentTerm * W,
+// F * W), instead of max'd with the literal term: ^a*a*a^500b sized
+// so partitions fit the budget burned partitions x suffix steps,
+// 1025 ms/frame and 19.9 s at load, the frontier-closer variant
+// ^a*a*a^500%f[%z]b 568 ms; contained in frames and at load across
+// quantifier/class/nested/inner-backref/unanchored/gmatch/frontier
+// variants, scaled fitting shapes pinned exact on both charges, and
+// legitimate variable-capture/segment/frontier shapes passing
+// exactly). Synthetic scripts
 // only, no ROM.
 //
 // Any failed assertion throws; the runner reports the error and exits nonzero.
@@ -3475,7 +3488,433 @@ export async function runQuotaProof(Module, syntheticSource) {
       }
     }
 
-    result.asserts = 'all scenarios a-z passed';
+    // ---- aa. FIX9: variable-capture minimum width + segment x width product ----
+    {
+      // The FIX9 re-review HOLD, three composition escapes of the
+      // max(segmentTerm, F*W) model with W adding 0 for a variable
+      // capture:
+      //  1. "(b*"..a^295..")"..("%1"):rep(147).."b" over a^80000:
+      //     plen 594, gate 'a', F = 80000, capture VARIABLE (b*) so
+      //     W = plen and F*W = 47,520,000 fits the 50M load budget,
+      //     but the capture's mandatory content is a^295 and every %1
+      //     memcmp-compares 295 bytes at every start — 1128 ms at
+      //     load. FIX9 charges a variable capture's mandatory MINIMUM
+      //     length: W = 594 + 147*295 = 43,959, F*W = 3,516,720,000.
+      //  2. "^a*a*"..a^500.."b" over an 'a' run: anchored, so the
+      //     literal term is only the W/16 floor and the segment term
+      //     is partitions binomial(R+2,2) — but EVERY partition walks
+      //     the ~500-item literal suffix before failing. R sized so
+      //     partitions fit (frame R=2000: 2,003,001 < 5M; load
+      //     R=9000: 40,513,501 < 50M) burned partitions x suffix
+      //     steps: 1025 ms/frame, 19.9 s at load.
+      //  3. "^a*a*"..a^500.."%f[%z]b": the frontier closer does not
+      //     change the per-partition suffix walk — 568 ms.
+      // FIX9 composes the shapes as a PRODUCT: term =
+      // max(segmentTerm * W, F * W), segmentTerm being the
+      // dangerous-partitions term (instances or suffix candidates;
+      // the linear R/16 candidate term is not multiplied, and no
+      // suffix-position tracking — the full W multiplies even when
+      // the suffix precedes the segment or sits behind a frontier
+      // that fails first, conservative by design). The gmatch
+      // per-iteration term carries the same factor. Containment in
+      // frames and at load for all three escapes, scaled fitting
+      // shapes as the calibration pins, discriminating variants, and
+      // legitimate fidelity (s/v6/w8/x7/z6 shapes keep passing: the
+      // literal term dominates y/x3, the segment terms of v6/x7 are
+      // tiny against their budgets).
+
+      // Frame helper: rotate find/match/gsub over big/pat for 20
+      // frames at DEFAULT quota; exact counts nil/0 results.
+      const aaFrame = (label, setup) => {
+        restartWith([
+          'callbacks:add("frame", function() host_frames = (host_frames or 0) + 1 end)',
+          ...setup,
+          'aa_exact = 0',
+          'callbacks:add("frame", function()',
+          '  local v = (frame_n or 0) + 1',
+          '  frame_n = v',
+          '  local op = (v - 1) % 3',
+          '  if op == 0 then',
+          '    if big:find(pat) == nil then aa_exact = aa_exact + 1 end',
+          '  elseif op == 1 then',
+          '    if string.match(big, pat) == nil then aa_exact = aa_exact + 1 end',
+          '  else',
+          '    local g, n = string.gsub(big, pat, "x")',
+          '    if n == 0 and #g == #big then aa_exact = aa_exact + 1 end',
+          '  end',
+          'end)',
+        ].join('\n'));
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        const ms20 = runFrames(20);
+        const out = {
+          hostFrames: readGlobal('host_frames'),
+          exact: readGlobal('aa_exact'),
+          quotaErrors: stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore,
+          errors: stat(STAT.ERROR_COUNT) - errBefore,
+          code: stat(STAT.LAST_ERROR_CODE),
+          ms20, msPerFrame: ms20 / 20,
+        };
+        expect(out.hostFrames >= 20, `scenario ${label}: frames must keep advancing`, out);
+        expect(ms20 < 1000, `scenario ${label}: inside the 50 ms/frame deadline`, out);
+        return out;
+      };
+      const aaContained = (label, out) => {
+        expect(out.quotaErrors === 20,
+          `scenario ${label}: every frame must end in a quota error (20/20)`, out);
+        expect(out.errors === 20, `scenario ${label}: 20 quota errors / 20 frames`, out);
+        expect(out.code === ERR.QUOTA_INSTR,
+          `scenario ${label}: error code should be quota-instructions`, out);
+      };
+      const aaFitting = (label, out) => {
+        expect(out.exact === 20,
+          `scenario ${label}: every scaled call must return the exact nil/0 result`, out);
+        expect(out.quotaErrors === 0 && out.errors === 0,
+          `scenario ${label}: a scaled-to-budget call must fit the frame budget AND deadline`, out);
+      };
+      // Load helper: top-level find/match/gsub (+ optional gmatch
+      // first iteration) of pat over big, one restart per op.
+      const aaLoads = (label, setup, contained, withGmatch) => {
+        const ops = [
+          ['find', contained ? 'return big:find(pat)'
+            : 'aa_ok = (big:find(pat) == nil) and 1 or 0'],
+          ['match', contained ? 'return string.match(big, pat)'
+            : 'aa_ok = (string.match(big, pat) == nil) and 1 or 0'],
+          ['gsub', contained ? 'local g, n = string.gsub(big, pat, "x") return g, n'
+            : 'local g, n = string.gsub(big, pat, "x") aa_ok = (n == 0 and #g == #big) and 1 or 0'],
+        ];
+        if (withGmatch) {
+          ops.push(['gmatch-first', 'local it = big:gmatch(pat) return it()']);
+        }
+        const loads = {};
+        for (const [op, tail] of ops) {
+          const t0 = performance.now();
+          const rc = restart([...setup, tail].join('\n'));
+          const loadMs = performance.now() - t0;
+          expect(loadMs < 500,
+            `scenario ${label} (${op}): inside the 500 ms load deadline`, { rc, loadMs });
+          if (contained) {
+            expect(rc === -4,
+              `scenario ${label} (${op}): the load must fail contained`, { rc, loadMs });
+            const code = stat(STAT.LAST_ERROR_CODE);
+            expect(code === ERR.QUOTA_INSTR,
+              `scenario ${label} (${op}): quota-instructions classification`, { code });
+            loads[op] = { loadRc: rc, loadMs, lastErrorCode: code };
+          } else {
+            const ok = readGlobal('aa_ok');
+            expect(rc === 0, `scenario ${label} (${op}): the scaled load must fit`, { rc, loadMs });
+            expect(ok === 1, `scenario ${label} (${op}): exact nil/0 result`, { ok });
+            loads[op] = { loadRc: rc, loadMs, exact: ok };
+          }
+        }
+        if (contained) {
+          const msg = copyLastError();
+          expect(msg.text.includes('MGS_QUOTA') && msg.text.includes('instruction'),
+            `scenario ${label}: the message must carry the MGS_QUOTA marker`, msg);
+          expect(load('aa_after = 5') === 0,
+            `scenario ${label}: a good load must succeed right after (host alive)`);
+          expect(readGlobal('aa_after') === 5,
+            `scenario ${label}: the good load must have actually run`);
+        }
+        return loads;
+      };
+
+      // aa1: escape 1 containment, frame + load (gmatch shape as the
+      // model has it: creation fits, the first iteration carries c1).
+      {
+        const setup = [
+          'local big = string.rep("a", 80000)',
+          'local pat = "(b*" .. string.rep("a", 295) .. ")" .. ("%1"):rep(147) .. "b"',
+        ];
+        const frameSetup = setup.map((l) => l.replace('local ', ''));
+        const out = aaFrame('aa1', frameSetup);
+        aaContained('aa1', out);
+        result.scenarios.aa1_varcap_frame = {
+          probe: 'rotate find/match/gsub of (b*a^295)%1x147b over a^80000, DEFAULT quota',
+          charge: 'plen 594, capture min 295, W = 594 + 147*295 = 43,959; F*W = 3,516,720,000 > 5M (old F*plen = 47,520,000)',
+          ...out,
+        };
+        const loads = aaLoads('aa1', setup, true, true);
+        result.scenarios.aa1_varcap_load = {
+          probe: 'top-level find/match/gsub/gmatch-first of (b*a^295)%1x147b over a^80000 (load 50M/500 ms, was 1128 ms)',
+          charge: 'W = 43,959; F*W = 3,516,720,000 >> 50M (gmatch: creation fits, first iteration trips)',
+          loads,
+        };
+      }
+
+      // aa2: escape 1 scaled FITTING, frame + load (calibration pin
+      // for the minimum-length charge: the most matcher work a
+      // fitting minimum-width charge can buy; zero quota errors is
+      // the deadline proof via the forced post-delegation clock read).
+      {
+        const out = aaFrame('aa2', [
+          'big = string.rep("a", 10000)',
+          'pat = "(b*" .. string.rep("a", 20) .. ")" .. ("%1"):rep(20) .. "b"',
+        ]);
+        aaFitting('aa2', out);
+        result.scenarios.aa2_varcap_scaled_frame = {
+          probe: 'rotate find/match/gsub of (b*a^20)%1x20b over a^10000, DEFAULT quota',
+          charge: 'plen 65, W = 65 + 20*20 = 465; F*W = 4,650,000 of 5M',
+          ...out,
+        };
+        const loads = aaLoads('aa2', [
+          'local big = string.rep("a", 80000)',
+          'local pat = "(b*" .. string.rep("a", 20) .. ")" .. ("%1"):rep(25) .. "b"',
+        ], false, false);
+        result.scenarios.aa2_varcap_scaled_load = {
+          probe: 'top-level find/match/gsub of (b*a^20)%1x25b over a^80000 (load 50M/500 ms)',
+          charge: 'plen 75, W = 75 + 25*20 = 575; F*W = 46,000,000 of 50M',
+          loads,
+        };
+      }
+
+      // aa3: escape 2 containment, frame + load.
+      {
+        const out = aaFrame('aa3', [
+          'big = string.rep("a", 2000)',
+          'pat = "^a*a*" .. string.rep("a", 500) .. "b"',
+        ]);
+        aaContained('aa3', out);
+        result.scenarios.aa3_segment_literal_frame = {
+          probe: 'rotate find/match/gsub of ^a*a*a^500b over a^2000, DEFAULT quota (was 1025 ms/frame)',
+          charge: 'partitions binomial(2002,2) = 2,003,001 (fit the old max term); x W 505 = 1,011,515,505 > 5M',
+          ...out,
+        };
+        const loads = aaLoads('aa3', [
+          'local big = string.rep("a", 9000)',
+          'local pat = "^a*a*" .. string.rep("a", 500) .. "b"',
+        ], true, false);
+        result.scenarios.aa3_segment_literal_load = {
+          probe: 'top-level find/match/gsub of ^a*a*a^500b over a^9000 (load 50M/500 ms, was 19.9 s)',
+          charge: 'partitions binomial(9002,2) = 40,513,501 (fit the old load term); x W 505 = 20,459,318,005 >> 50M',
+          loads,
+        };
+      }
+
+      // aa4: escape 2 scaled FITTING, frame + load (calibration pin
+      // for the product: real work ~partitions x suffix walk).
+      {
+        const out = aaFrame('aa4', [
+          'big = string.rep("a", 450)',
+          'pat = "^a*a*" .. string.rep("a", 40) .. "b"',
+        ]);
+        aaFitting('aa4', out);
+        result.scenarios.aa4_segment_literal_scaled_frame = {
+          probe: 'rotate find/match/gsub of ^a*a*a^40b over a^450, DEFAULT quota',
+          charge: 'partitions binomial(452,2) = 101,926; x W 45 = 4,586,670 of 5M',
+          ...out,
+        };
+        const loads = aaLoads('aa4', [
+          'local big = string.rep("a", 1800)',
+          'local pat = "^a*a*" .. string.rep("a", 25) .. "b"',
+        ], false, false);
+        result.scenarios.aa4_segment_literal_scaled_load = {
+          probe: 'top-level find/match/gsub of ^a*a*a^25b over a^1800 (load 50M/500 ms)',
+          charge: 'partitions binomial(1802,2) = 1,622,701; x W 30 = 48,681,030 of 50M',
+          loads,
+        };
+      }
+
+      // aa5: escape 3 (frontier closer) containment + scaled fitting.
+      {
+        const out = aaFrame('aa5', [
+          'big = string.rep("a", 2000)',
+          'pat = "^a*a*" .. string.rep("a", 500) .. "%f[%z]b"',
+        ]);
+        aaContained('aa5', out);
+        result.scenarios.aa5_frontier_literal_frame = {
+          probe: 'rotate find/match/gsub of ^a*a*a^500%f[%z]b over a^2000, DEFAULT quota (was 568 ms)',
+          charge: 'partitions 2,003,001; plen 511; product 1,023,533,511 > 5M',
+          ...out,
+        };
+        const loads = aaLoads('aa5', [
+          'local big = string.rep("a", 9000)',
+          'local pat = "^a*a*" .. string.rep("a", 500) .. "%f[%z]b"',
+        ], true, false);
+        result.scenarios.aa5_frontier_literal_load = {
+          probe: 'top-level find/match/gsub of ^a*a*a^500%f[%z]b over a^9000 (load 50M/500 ms)',
+          charge: 'partitions 40,513,501; x W 511 = 20,702,399,011 >> 50M',
+          loads,
+        };
+        const fit = aaFrame('aa5-fit', [
+          'big = string.rep("a", 450)',
+          'pat = "^a*a*" .. string.rep("a", 34) .. "%f[%z]b"',
+        ]);
+        aaFitting('aa5-fit', fit);
+        result.scenarios.aa5_frontier_literal_scaled_frame = {
+          probe: 'rotate find/match/gsub of ^a*a*a^34%f[%z]b over a^450, DEFAULT quota',
+          charge: 'partitions 101,926; plen 45; product 4,586,670 of 5M',
+          ...fit,
+        };
+      }
+
+      // aa6: variants — quantifier/class/nested minimum shapes at
+      // load, discriminating inner-backref and unanchored-product
+      // shapes in frames, gmatch product, frontier-before-suffix
+      // conservative product.
+      {
+        const aa6 = {};
+        const loadVariants = [
+          // (a^295b+), not (b+a^295): a leading b+ would BE the gate
+          // item (F = 0 over an all-a subject, matcher dies on the
+          // first byte — genuinely cheap); the mandatory a-run first
+          // keeps gate a and min 296.
+          ['bplus', '"(" .. string.rep("a", 295) .. "b+)" .. ("%1"):rep(147) .. "b"',
+            'min 296, W = 594 + 147*296 = 44,106'],
+          ['blazy', '"(b-" .. string.rep("a", 295) .. ")" .. ("%1"):rep(147) .. "b"',
+            'min 295, W = 43,959'],
+          ['bclass', '"([b]*" .. string.rep("a", 295) .. ")" .. ("%1"):rep(147) .. "b"',
+            'plen 596, min 295, W = 43,961'],
+          ['nested', '"((b*" .. string.rep("a", 295) .. "))" .. ("%1"):rep(147) .. "b"',
+            'plen 596, min 295 through the nested close, W = 43,961'],
+        ];
+        for (const [name, patExpr, charge] of loadVariants) {
+          const t0 = performance.now();
+          const rc = restart([
+            'local big = string.rep("a", 80000)',
+            `local pat = ${patExpr}`,
+            'return big:find(pat)',
+          ].join('\n'));
+          const loadMs = performance.now() - t0;
+          expect(rc === -4, `scenario aa6 (${name}): load must fail contained`, { rc, loadMs });
+          expect(loadMs < 500, `scenario aa6 (${name}): inside the load deadline`, { loadMs });
+          aa6[name] = { charge, loadRc: rc, loadMs };
+        }
+        // inner backref to a variable capture, discriminating:
+        // ((b*a^20)%2)%1x20b over a^10000 — plen 69, capture2 min 20
+        // (inner %2 adds 20 to W), capture1 min 40 (each %1 adds 40):
+        // W = 69 + 20 + 20*40 = 889, F*W = 8,890,000 > 5M. Adding 0
+        // for variable captures would charge 690,000 and fit.
+        const inner = aaFrame('aa6-inner', [
+          'big = string.rep("a", 10000)',
+          'pat = "((b*" .. string.rep("a", 20) .. ")%2)" .. ("%1"):rep(20) .. "b"',
+        ]);
+        aaContained('aa6-inner', inner);
+        aa6.inner_backref_variable = {
+          charge: 'plen 69, W = 69 + 20 + 20*40 = 889; F*W = 8,890,000 > 5M (variable-adds-0 would fit at 690,000)',
+          ...inner,
+        };
+        // unanchored segment x literal, discriminating: a*a*a^500b
+        // over a^200 — runSum binomial(203,3) = 1,373,701 fits the
+        // old max term; product x505 = 693,719,005.
+        const unanch = aaFrame('aa6-unanchored', [
+          'big = string.rep("a", 200)',
+          'pat = "a*a*" .. string.rep("a", 500) .. "b"',
+        ]);
+        aaContained('aa6-unanchored', unanch);
+        aa6.unanchored_product = {
+          charge: 'runSum binomial(203,3) = 1,373,701; x W 505 = 693,719,005 > 5M',
+          ...unanch,
+        };
+        // gmatch segment x literal: creation fits, first iteration
+        // carries c1 = max(segment*W, literal) and trips.
+        {
+          const t0 = performance.now();
+          const rc = restart([
+            'local big = string.rep("a", 200)',
+            'local pat = "a*a*" .. string.rep("a", 500) .. "b"',
+            'local it = big:gmatch(pat) return it()',
+          ].join('\n'));
+          const loadMs = performance.now() - t0;
+          expect(rc === -4, 'scenario aa6 (gmatch): first iteration must fail contained', { rc, loadMs });
+          expect(loadMs < 500, 'scenario aa6 (gmatch): inside the load deadline', { loadMs });
+          aa6.gmatch_product = { loadRc: rc, loadMs };
+        }
+        // frontier BEFORE the suffix: the frontier fails before the
+        // suffix is walked, and the product charges it anyway —
+        // documented conservative bound, no suffix-position tracking.
+        const frontFirst = aaFrame('aa6-frontier-first', [
+          'big = string.rep("a", 2000)',
+          'pat = "^a*a*%f[%z]" .. string.rep("a", 500) .. "b"',
+        ]);
+        aaContained('aa6-frontier-first', frontFirst);
+        aa6.frontier_before_suffix = {
+          charge: 'partitions 2,003,001; plen 511; product 1,023,533,511 (conservative: frontier fails before the suffix walk)',
+          ...frontFirst,
+        };
+        expect(load('aa6_ok = 5') === 0, 'scenario aa6: a good load must succeed after');
+        result.scenarios.aa6_variants = aa6;
+      }
+
+      // aa7: legitimate fidelity on both new charges (frame
+      // callback, exact results, zero errors of any kind).
+      {
+        const rc = restart([
+          'aa7_checks = 0',
+          'aa7_failed = 0',
+          'local function ok(cond)',
+          '  aa7_checks = aa7_checks + 1',
+          '  if not cond then aa7_failed = aa7_failed + 1 end',
+          'end',
+          'local function run()',
+          '  do',
+          '    local s = string.rep("a", 40)',
+          '    local p = "(b*" .. string.rep("a", 20) .. ")%1"',
+          '    local f1, f2 = s:find(p)',
+          '    ok(f1 == 1 and f2 == 40)',
+          '  end',
+          '  do',
+          '    local f1, f2 = ("bbaaa bbaaa"):find("(b+aaa) %1")',
+          '    ok(f1 == 1 and f2 == 11)',
+          '  end',
+          '  do',
+          '    local s = string.rep("a", 12)',
+          '    local f1, f2 = s:find("((b*aaa)%2)%1")',
+          '    ok(f1 == 1 and f2 == 12)',
+          '  end',
+          '  do',
+          '    local s = "()" .. string.rep("a", 20) .. "()" .. string.rep("a", 20)',
+          '    local p = "(%b()" .. string.rep("a", 20) .. ")%1"',
+          '    local f1, f2 = s:find(p)',
+          '    ok(f1 == 1 and f2 == 44)',
+          '  end',
+          '  do',
+          '    local s = string.rep("a", 42) .. "b"',
+          '    local p = "^a*a*" .. string.rep("a", 40) .. "b"',
+          '    local f1, f2 = s:find(p)',
+          '    ok(f1 == 1 and f2 == 43)',
+          '  end',
+          '  do',
+          '    local s = string.rep("a", 36) .. "b"',
+          '    local p = "^a*a*" .. string.rep("a", 34) .. "%f[%b]b"',
+          '    local f1, f2 = s:find(p)',
+          '    ok(f1 == 1 and f2 == 37)',
+          '  end',
+          '  do',
+          '    local f1, f2 = ("aac"):find("a*a*c")',
+          '    ok(f1 == 1 and f2 == 3)',
+          '  end',
+          '  do',
+          '    local y, m, d = ("2026-12-29"):match("(%d+)-(%d+)-(%d+)")',
+          '    ok(y == "2026" and m == "12" and d == "29")',
+          '  end',
+          'end',
+          'callbacks:add("frame", function() run() aa7_ran = (aa7_ran or 0) + 1 end)',
+        ].join('\n'));
+        expect(rc === 0, 'scenario aa7: the fidelity script should load', { rc });
+        const quotaBefore = stat(STAT.QUOTA_ERROR_COUNT);
+        const errBefore = stat(STAT.ERROR_COUNT);
+        runFrames(1);
+        const checks = readGlobal('aa7_checks');
+        const failed = readGlobal('aa7_failed');
+        const ran = readGlobal('aa7_ran');
+        const quotaErrors = stat(STAT.QUOTA_ERROR_COUNT) - quotaBefore;
+        const errors = stat(STAT.ERROR_COUNT) - errBefore;
+        expect(ran === 1, 'scenario aa7: the fidelity frame callback must run', { ran });
+        expect(failed === 0 && checks === 8,
+          'scenario aa7: every FIX9 fidelity check must pass exactly (8 ok() calls)',
+          { checks, failed });
+        expect(quotaErrors === 0 && errors === 0,
+          'scenario aa7: legitimate shapes must record zero errors of any kind',
+          { quotaErrors, errors });
+        result.scenarios.aa7_legit_fidelity = {
+          ran: 'frame callback, 1 frame, DEFAULT quota',
+          checks, failed, quotaErrorCount: quotaErrors, errorCount: errors,
+        };
+      }
+    }
+
+    result.asserts = 'all scenarios a-aa passed';
     return result;
   } finally {
     if (watchdog) clearTimeout(watchdog);

@@ -63,8 +63,13 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    again for a backreference — multiplied by
  *    binomial(maxRun+count, count) for every other instance, so
  *    identical sequential segments multiply instead of deduplicating
- *    into one candidate; single-instance patterns keep exactly the
- *    run-sum-only term. Subject scans are cached per distinct
+ *    into one candidate; since FIX9 that partitions term is multiplied
+ *    by the expanded attempt width W (partitions x width, not
+ *    max(partitions, literal) — every partition walks up to W suffix
+ *    item steps before failing: ^a*a*..a^500..b sized to fit the
+ *    partition term burned 1025 ms/frame and 19.9 s at load, the
+ *    frontier-closer variant 568 ms; the linear R/16 candidate term
+ *    is not multiplied). Subject scans are cached per distinct
  *    (bitmap, count) shape (at most 8; the 9th saturates) and the
  *    instance list is capped (1024; beyond saturates) — a conservative
  *    worst case, so some fast
@@ -95,7 +100,10 @@ extern struct mScriptEngine2* const mSCRIPT_ENGINE_LUA;
  *    its whole capture at every start, expanding the per-attempt
  *    compare width beyond the pattern bytes, which the probe
  *    "("..a^295..")"..("%1"):rep(147).."b" over a^80000 exploited at
- *    1124 ms at load; plain find keeps
+ *    1124 ms at load; FIX9 charges a VARIABLE capture's mandatory
+ *    MINIMUM length instead of 0 ("(b*"..a^295..")".."(%1)":rep(147)
+ *    .."b" fit the load budget at F*#pattern while every %1 compared
+ *    the mandatory 295 bytes, 1128 ms at load); plain find keeps
  *    F*#needle/16, lmemfind being genuinely faster per compare)
  *    where F counts the subject bytes of the GATE
  *    item — the first mandatory CHAR item (quant 0 or '+') after
